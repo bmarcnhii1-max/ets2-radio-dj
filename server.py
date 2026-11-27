@@ -2383,6 +2383,10 @@ def dj_thread():
 
                     current_seek = start_sec
                     start_sec = 0
+                    # Один авто-повтор при обрыве стрима посреди трека:
+                    # свежий URL, продолжение с места обрыва. Второй обрыв — скип.
+                    mid_retry_used = False
+                    retry_pending = False
 
                     while True:
                         if skip_event.is_set() or not cmd_queue.empty():
@@ -2504,6 +2508,21 @@ def dj_thread():
                                     instant_fail_streak += 1
                                 else:
                                     instant_fail_streak = 0
+                                # Обрыв посреди трека (URL умер/сеть мигнула):
+                                # один повтор со свежим URL на текущей позиции —
+                                # трек доигрывается вместо молчаливого скипа
+                                try:
+                                    _dur = int(current_track_info.get("duration") or 0)
+                                except (TypeError, ValueError):
+                                    _dur = 0
+                                if (str(input_source).startswith('http')
+                                        and current_track_info.get("duration_known") and _dur > 30
+                                        and elapsed < _dur * 0.9 and not mid_retry_used):
+                                    mid_retry_used = True
+                                    retry_pending = True
+                                    stream_url_cache.pop(vid, None)
+                                    current_seek = max(0, int(current_track_info.get("current_time") or elapsed))
+                                    print(f"[DJ] стрим оборвался на {elapsed:.0f}с из {_dur}с — продолжу со свежего URL с позиции {current_seek}", flush=True)
                                 break
 
                             if skip_event.is_set() or not cmd_queue.empty() or seek_event.is_set():
@@ -2518,6 +2537,7 @@ def dj_thread():
                         kill_current_proc()
 
                         if seek_event.is_set():
+                            retry_pending = False
                             print(f"[SEEK] пересборка ffmpeg на позиции {target_seek_time}", flush=True)
                             flush_listeners()
                             current_seek = target_seek_time
@@ -2527,8 +2547,19 @@ def dj_thread():
                             # когда поток возобновляется
                             push_chunk(MP3_SILENCE_FRAME * 38)
                             continue
-                        else:
-                            break
+
+                        if retry_pending:
+                            retry_pending = False
+                            new_src, _info = get_direct_stream_url(vid)
+                            if new_src:
+                                input_source = new_src
+                                print(f"[DJ] трек продолжается со свежего URL с позиции {current_seek}", flush=True)
+                                flush_listeners()
+                                push_chunk(MP3_SILENCE_FRAME * 10)
+                                continue
+                            print("[DJ] свежий URL не получен — перехожу к следующему треку", flush=True)
+
+                        break
 
                     # Полоса мгновенных смертей: не выжигаем очередь, ждём
                     # (перезапуск сервера из start_radio.bat чинит мёртвую консоль)
