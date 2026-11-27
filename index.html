@@ -331,6 +331,12 @@
         <div class="muted" style="font-size:10.5px;">Применяется сразу, даже во время трека</div>
       </div>
       <div class="setting-item">
+        <label>Last.fm API key (жанры для рекомендаций):</label>
+        <input type="text" id="settingLastfmKey" placeholder="ключ с last.fm/api/account/create"
+               onchange="updateSettings()" autocomplete="off" />
+        <div class="muted" style="font-size:10.5px;">Бесплатный ключ: <a href="https://www.last.fm/api/account/create" target="_blank">last.fm/api/account/create</a>. Без ключа жанровый профиль просто выключен.</div>
+      </div>
+      <div class="setting-item">
         <label>Усиление звука: <b id="boostLabel" style="color:var(--primary);">100%</b></label>
         <input type="range" id="settingBoostSlider" min="50" max="160" step="5" value="100"
                oninput="document.getElementById('boostLabel').textContent = this.value + '%'"

@@ -1275,6 +1275,7 @@ async function updateStatus() {
       };
       setIfIdle('settingBitrate', data.config.bitrate);
       setIfIdle('settingEq', data.config.eq_preset);
+      setIfIdle('settingLastfmKey', data.config.lastfm_api_key);
       const boostSlider = document.getElementById('settingBoostSlider');
       if (boostSlider && document.activeElement !== boostSlider) {
         const pct = Math.round((parseFloat(data.config.volume_boost) || 1) * 100);
@@ -1568,6 +1569,7 @@ async function updateSettings() {
   try {
     const bitrate = document.getElementById('settingBitrate').value;
     const eq_preset = document.getElementById('settingEq').value;
+    const lastfm_api_key = document.getElementById('settingLastfmKey').value.trim();
     const volume_boost = (parseInt(document.getElementById('settingBoostSlider').value, 10) || 100) / 100;
     const cache_limit = document.getElementById('settingLimit').value;
     const discord_rpc = document.getElementById('discordRpcToggle').checked;
@@ -1576,7 +1578,7 @@ async function updateSettings() {
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bitrate, eq_preset, volume_boost, cache_limit, discord_rpc, cache_enabled })
+      body: JSON.stringify({ bitrate, eq_preset, lastfm_api_key, volume_boost, cache_limit, discord_rpc, cache_enabled })
     });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить настройки');

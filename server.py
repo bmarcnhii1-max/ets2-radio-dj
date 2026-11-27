@@ -75,6 +75,7 @@ app_config = {
     "bitrate": "128k",
     "volume_boost": "1.0",
     "eq_preset": "off",
+    "lastfm_api_key": "",
     "discord_rpc": False,
     "cache_enabled": False,  # стрим напрямую без записи на диск
 }
@@ -1360,11 +1361,60 @@ def load_taste_store():
             if now - (prof.get("updated") or 0) > 86400:
                 prof["artists"] = {k: round(max(-12.0, min(12.0, v * 0.85)), 2)
                                    for k, v in (prof.get("artists") or {}).items()}
+                prof["tags"] = {k: round(v * 0.85, 2)
+                                for k, v in (prof.get("tags") or {}).items() if v > 0.05}
                 prof["updated"] = now
 
 def save_taste_store():
     with taste_lock:
         atomic_json_dump(TASTE_FILE, taste_store)
+
+# --- ЖАНРОВЫЙ ПРОФИЛЬ ЧЕРЕЗ ТЕГИ LAST.FM ---
+# Бесплатный ключ с last.fm/api/account/create. Подход «история юзера +
+# теги артистов» взят из проекта Hybrid-Music-Recommendation-System (MelodyMind):
+# github.com/indranil143/Hybrid-Music-Recommendation-System
+artist_tags_cache = BoundedDict(500)
+LASTFM_TAG_TTL_SEC = 7 * 86400      # теги артиста почти не меняются
+LASTFM_NEG_TTL_SEC = 3600           # неудачный запрос — не дёргаем API час
+LASTFM_JUNK_TAGS = {"seen live", "seen in concert", "favorites", "favourite",
+                    "favorite", "check out", "concert", "live"}
+
+def get_artist_tags(artist, fetch=True):
+    """Топ-теги артиста через Last.fm artist.gettoptags. Кэш: 7 дней,
+    пустой ответ — час. Без ключа в конфиге фича тихо выключена.
+    fetch=False — только кэш (горячий скоринг сеть не дёргает)."""
+    key_name = _norm_artist_key(artist)
+    if not key_name or not str(app_config.get("lastfm_api_key") or "").strip():
+        return []
+    now = time.time()
+    cached = artist_tags_cache.get(key_name)
+    if cached:
+        ts, tags, ttl = cached
+        if now - ts < ttl:
+            return tags
+        if not fetch:
+            return []
+    elif not fetch:
+        return []
+    tags = []
+    try:
+        r = requests.get(
+            "https://ws.audioscrobbler.com/2.0/",
+            params={"method": "artist.gettoptags", "artist": artist,
+                    "api_key": app_config.get("lastfm_api_key"), "format": "json"},
+            timeout=4)
+        if r.status_code == 200:
+            for tg in (r.json().get("toptags", {}).get("tag") or []):
+                name = str(tg.get("name") or "").strip().lower()
+                if name and name not in LASTFM_JUNK_TAGS:
+                    tags.append(name)
+                if len(tags) >= 6:
+                    break
+    except Exception:
+        tags = []
+    ttl = LASTFM_TAG_TTL_SEC if tags else LASTFM_NEG_TTL_SEC
+    artist_tags_cache[key_name] = (now, tags, ttl)
+    return tags
 
 def bump_artist_affinity(profile_name, artist, delta):
     key = _norm_artist_key(artist)
@@ -1377,6 +1427,25 @@ def bump_artist_affinity(profile_name, artist, delta):
         artists[key] = round(val, 2)
         prof["updated"] = time.time()
         save_taste_store()
+    # Положительные сигналы прокачивают и жанровый профиль (теги Last.fm):
+    # лайк/дослушивание говорят «вот такой звук мне нравится»
+    if delta > 0:
+        try:
+            tags = get_artist_tags(artist)
+            if tags:
+                with taste_lock:
+                    prof = taste_store.setdefault("profiles", {}).setdefault(profile_name, {"artists": {}, "updated": 0})
+                    tagw = prof.setdefault("tags", {})
+                    for t in tags:
+                        tagw[t] = round(tagw.get(t, 0.0) + float(delta) / 2.0, 2)
+                    # не даём тег-профилю разбухать: держим топ-80
+                    if len(tagw) > 100:
+                        top = sorted(tagw.items(), key=lambda x: -x[1])[:80]
+                        prof["tags"] = dict(top)
+                    prof["updated"] = time.time()
+                    save_taste_store()
+        except Exception:
+            pass
 
 def get_artist_affinity(profile_name, artist):
     key = _norm_artist_key(artist)
@@ -1403,10 +1472,27 @@ def score_candidate_pick(profile_name, pick):
         reason = f"Нравится: {artist}"
     elif aff <= -3.0:
         reason = f"Раньше скипал {artist}"
+    # Жанровый профиль: совпадение тегов Last.fm кандидата с твоими весами.
+    # Только кэшированные теги — сеть в скоринге не дёргаем (fetch=False).
+    tag_bonus = 0.0
+    best_tag = ""
+    if not reason or reason == "Новое для тебя":
+        cand_tags = get_artist_tags(artist, fetch=False)
+        if cand_tags:
+            with taste_lock:
+                tagw = (taste_store.get("profiles", {}).get(profile_name) or {}).get("tags") or {}
+            overlap = {t: tagw[t] for t in cand_tags if tagw.get(t, 0.0) > 0}
+            if overlap:
+                tag_bonus = min(3.0, sum(overlap.values()))
+                score += tag_bonus
+                best_tag = max(overlap, key=overlap.get)
     if not reason:
-        # Артист неизвестен — небольшой бонус на исследование нового
-        reason = "Новое для тебя"
-        score += 0.8
+        if tag_bonus >= 1.0:
+            reason = f"Знакомый звук: {best_tag}"
+        else:
+            # Артист неизвестен — небольшой бонус на исследование нового
+            reason = "Новое для тебя"
+            score += 0.8
     return score, reason
 
 def get_taste_summary(profile_name, loved_n=4, skipped_n=3):
@@ -2142,6 +2228,10 @@ def dj_thread():
                             if cache_on:
                                 bg_download_pool.submit(download_track_bg, next_vid)
                             threading.Thread(target=get_direct_stream_url, args=(next_vid,), daemon=True).start()
+                        # теги артистов очереди — чтобы скоринг уже имел их в кэше
+                        next_artist = q_item.get("artist") or ""
+                        if next_artist:
+                            threading.Thread(target=get_artist_tags, args=(next_artist,), daemon=True).start()
 
                     thumb_url = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
                     is_from_cache = bool(local_file)
@@ -3328,6 +3418,16 @@ def build_home_picks(base_picks, seed_vids, exclude_recent=True):
                 picks.append(dict(p))
                 if len(picks) >= 27:
                     break
+
+    # Прогрев кэша тегов артистов подборки: следующий скоринг уже будет
+    # учитывать жанровый профиль (сеть в горячем скоринге не дёргается)
+    if str(app_config.get("lastfm_api_key") or "").strip():
+        unique_artists = {p.get("artist") for p in picks if p.get("artist")}
+
+        def _warm_tags():
+            for a in list(unique_artists):
+                get_artist_tags(a)
+        threading.Thread(target=_warm_tags, daemon=True).start()
 
     return picks[:27]
 
