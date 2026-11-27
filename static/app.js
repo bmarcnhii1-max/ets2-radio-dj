@@ -1233,7 +1233,8 @@ async function updateStatus() {
       document.getElementById('timelineFill').style.width = percent + '%';
     }
 
-    document.getElementById('cacheStatHeader').textContent = data.config && data.config.cache_enabled === false
+    const cacheStatHeader = document.getElementById('cacheStatHeader');
+    if (cacheStatHeader) cacheStatHeader.textContent = data.config && data.config.cache_enabled === false
       ? 'стрим'
       : `${data.cache_mb} МБ (${data.cache_count})`;
     document.getElementById('cacheDetailed').textContent = `${data.cache_count} треков (${data.cache_mb} МБ)`;
