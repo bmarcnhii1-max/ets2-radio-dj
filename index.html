@@ -6,7 +6,7 @@
   <title>ETS2 Radio DJ</title>
   <link rel="icon" href="data:," />
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -68,10 +68,6 @@
         <select id="headerProfileSelect" onchange="switchProfile(this.value)">
           <option value="Мой профиль">Мой профиль</option>
         </select>
-      </div>
-      <div class="pill">
-        <span class="muted">Кеш:</span>
-        <span id="cacheStatHeader">0 МБ</span>
       </div>
     </div>
   </header>
@@ -209,7 +205,7 @@
           <button class="btn ghost" id="favoritesTabBtn" onclick="loadLibrary('favorites')">Избранное</button>
         </div>
       </div>
-      <div id="libraryList" class="list-scroll" style="max-height:420px;"><div class="muted" style="font-size:11px;">Загрузка...</div></div>
+      <div id="libraryList" class="list-scroll" style="max-height:420px;"><div class="muted" style="font-size:12.5px;">Загрузка...</div></div>
     </div>
   </div>
 
@@ -291,12 +287,12 @@
       <div class="section-divider" id="channelSection">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div class="muted" style="font-size:12px; font-weight:600;">Канал YouTube Music</div>
-          <button class="btn ghost" style="padding:4px 8px; font-size:11px;" onclick="loadProfileChannels()">Обновить</button>
+          <button class="btn ghost" style="padding:4px 8px; font-size:12.5px;" onclick="loadProfileChannels()">Обновить</button>
         </div>
         <div id="channelList" class="chips-wrap" style="margin-bottom:8px;"></div>
         <div style="display:flex; gap:6px;">
           <input type="text" id="manualChannelId" placeholder="Brand channel ID (необязательно)" style="flex:1; min-width:0;" />
-          <button class="btn" style="padding:6px 10px; font-size:11px;" onclick="setProfileChannel(document.getElementById('manualChannelId').value)">Применить</button>
+          <button class="btn" style="padding:6px 10px; font-size:12.5px;" onclick="setProfileChannel(document.getElementById('manualChannelId').value)">Применить</button>
         </div>
       </div>
 
@@ -328,26 +324,26 @@
           <option value="night">Ночь (компрессор, без скачков)</option>
           <option value="bass">Чистый бас</option>
         </select>
-        <div class="muted" style="font-size:10.5px;">Применяется сразу, даже во время трека</div>
+        <div class="muted" style="font-size:12.5px;">Применяется сразу, даже во время трека</div>
       </div>
       <div class="setting-item">
         <label>Last.fm API key (жанры для рекомендаций):</label>
         <input type="text" id="settingLastfmKey" placeholder="ключ с last.fm/api/account/create"
                onchange="updateSettings()" autocomplete="off" />
-        <div class="muted" style="font-size:10.5px;">Бесплатный ключ: <a href="https://www.last.fm/api/account/create" target="_blank">last.fm/api/account/create</a>. Без ключа жанровый профиль просто выключен.</div>
+        <div class="muted" style="font-size:12.5px;">Бесплатный ключ: <a href="https://www.last.fm/api/account/create" target="_blank">last.fm/api/account/create</a>. Без ключа жанровый профиль просто выключен.</div>
       </div>
       <div class="setting-item">
         <label>Усиление звука: <b id="boostLabel" style="color:var(--primary);">100%</b></label>
         <input type="range" id="settingBoostSlider" min="50" max="160" step="5" value="100"
                oninput="document.getElementById('boostLabel').textContent = this.value + '%'"
                onchange="updateSettings()" style="width:100%; accent-color: var(--primary);" />
-        <div class="muted" style="font-size:10.5px;">Применяется сразу, даже во время трека</div>
+        <div class="muted" style="font-size:12.5px;">Применяется сразу, даже во время трека</div>
       </div>
       <div class="setting-item">
         <div class="switch-row" style="padding:10px 12px;">
           <div>
             <b>Кеш на диск</b>
-            <div class="muted" style="font-size:11px;">Выкл = чистый стрим, ничего не пишется. Вкл = быстрые повторные треки.</div>
+            <div class="muted" style="font-size:12.5px;">Выкл = чистый стрим, ничего не пишется. Вкл = быстрые повторные треки.</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="cacheToggle" onchange="updateSettings()">
@@ -372,7 +368,7 @@
 
     <div class="section-divider" style="margin-top:16px;">
       <div style="font-weight:600; margin-bottom:8px;">Чёрный список артистов</div>
-      <div class="muted" style="font-size:11px; margin-bottom:10px;">Радио никогда не поставит их треки: ни в подборках, ни в очереди.</div>
+      <div class="muted" style="font-size:12.5px; margin-bottom:10px;">Радио никогда не поставит их треки: ни в подборках, ни в очереди.</div>
       <div style="display:flex; gap:8px;">
         <input type="text" id="blockedName" placeholder="Имя артиста, как в YouTube Music" style="flex:1; min-width:0;"
                onkeydown="if(event.key==='Enter') addBlockedArtist()" />
@@ -385,7 +381,7 @@
       <div class="switch-row">
         <div>
           <b>Discord Rich Presence</b>
-          <div class="muted" style="font-size:11px;">Показывать текущий трек в статусе Discord (нужен pip install pypresence)</div>
+          <div class="muted" style="font-size:12.5px;">Показывать текущий трек в статусе Discord (нужен pip install pypresence)</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="discordRpcToggle" onchange="updateSettings()">
@@ -395,7 +391,7 @@
       <div class="switch-row" style="margin-top:8px;">
         <div>
           <b>Радио в игре</b>
-          <div class="muted" id="ets2StatusText" style="font-size:11px;">Проверка live_streams.sii…</div>
+          <div class="muted" id="ets2StatusText" style="font-size:12.5px;">Проверка live_streams.sii…</div>
         </div>
         <button class="btn primary" style="padding:7px 14px;" onclick="ets2InstallStream()">Прописать</button>
       </div>
@@ -405,7 +401,7 @@
     <div class="card">
       <div class="muted" style="font-size:12.5px; font-weight:600;">Поток для <code>live_streams.sii</code>:</div>
       <div class="config-box">stream_data[]: "http://127.0.0.1:5000/radio.mp3|YT Automix DJ|Custom|RU|128|1"</div>
-      <div class="muted" style="font-size:11px; margin-top:6px;">OBS-оверлей для стрима: <a href="/overlay" target="_blank">/overlay</a> (Browser Source)</div>
+      <div class="muted" style="font-size:12.5px; margin-top:6px;">OBS-оверлей для стрима: <a href="/overlay" target="_blank">/overlay</a> (Browser Source)</div>
     </div>
   </div>
 
