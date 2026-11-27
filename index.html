@@ -321,6 +321,16 @@
           </select>
         </div>
       <div class="setting-item">
+        <label>Звук под кабину:</label>
+        <select id="settingEq" onchange="updateSettings()">
+          <option value="off">Обычный</option>
+          <option value="road">Дорога (бас и голос поверх шума)</option>
+          <option value="night">Ночь (компрессор, без скачков)</option>
+          <option value="bass">Чистый бас</option>
+        </select>
+        <div class="muted" style="font-size:10.5px;">Применяется сразу, даже во время трека</div>
+      </div>
+      <div class="setting-item">
         <label>Усиление звука: <b id="boostLabel" style="color:var(--primary);">100%</b></label>
         <input type="range" id="settingBoostSlider" min="50" max="160" step="5" value="100"
                oninput="document.getElementById('boostLabel').textContent = this.value + '%'"
@@ -353,6 +363,17 @@
         </div>
       </div>
       </div>
+
+    <div class="section-divider" style="margin-top:16px;">
+      <div style="font-weight:600; margin-bottom:8px;">Чёрный список артистов</div>
+      <div class="muted" style="font-size:11px; margin-bottom:10px;">Радио никогда не поставит их треки: ни в подборках, ни в очереди.</div>
+      <div style="display:flex; gap:8px;">
+        <input type="text" id="blockedName" placeholder="Имя артиста, как в YouTube Music" style="flex:1; min-width:0;"
+               onkeydown="if(event.key==='Enter') addBlockedArtist()" />
+        <button class="btn primary" style="padding:7px 14px;" onclick="addBlockedArtist()">Добавить</button>
+      </div>
+      <div id="blockedChips" class="chips-wrap" style="margin-top:10px;"></div>
+    </div>
 
     <div class="section-divider" style="margin-top:14px;">
       <div class="switch-row">

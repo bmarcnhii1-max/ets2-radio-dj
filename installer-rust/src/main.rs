@@ -470,6 +470,50 @@ enum LaunchStatus {
 
 struct LaunchState {
     status: LaunchStatus,
+    // Некоторые версии с GitHub Releases, новее текущей ("v1.3" -> Some("v1.3"))
+    update: Option<String>,
+}
+
+// Сравнение версий без крейтов: "v1.10.0" против "1.2" по числовым компонентам.
+fn is_newer(tag: &str, cur: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let a = parse(tag);
+    let b = parse(cur);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+// Раз в сутки (и один раз при старте через 3с) спрашиваем GitHub Releases:
+// если тег новее текущей версии — показываем строку с кнопкой в лаунчере.
+fn update_check_loop(state: Arc<Mutex<LaunchState>>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let ps = "(Invoke-RestMethod -Uri 'https://api.github.com/repos/bmarcnhii-max/ets2-radio-dj/releases/latest' -TimeoutSec 10).tag_name";
+        if let Ok(out) = hidden_command("powershell", &["-NoProfile", "-Command", ps]).output() {
+            let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if tag.starts_with('v') && is_newer(&tag, APP_VERSION) {
+                state.lock().unwrap().update = Some(tag);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(24 * 3600));
+    }
 }
 
 // Фоновый надзиратель: раз в 1.5с проверяет :5000, при падении поднимает
@@ -689,6 +733,33 @@ impl eframe::App for LauncherApp {
                                     ).color(DIM).size(11.0),
                                 );
                             });
+
+                        // ---- НОВОЕ ОБНОВЛЕНИЕ НА GITHUB ----
+                        let update_tag = self.state.lock().unwrap().update.clone();
+                        if let Some(tag) = update_tag {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("Доступна версия {}", tag))
+                                        .color(YELLOW)
+                                        .size(12.5)
+                                        .strong(),
+                                );
+                                if ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Открыть релиз").size(11.5).color(TEXT),
+                                    )
+                                    .min_size(egui::vec2(120.0, 28.0))
+                                    .fill(CARD2)
+                                    .rounding(8.0),
+                                ).clicked() {
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", "https://github.com/bmarcnhii-max/ets2-radio-dj/releases/latest"])
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .spawn();
+                                }
+                            });
+                        }
 
                         ui.add_space(10.0);
                         if ui.add(
@@ -978,11 +1049,15 @@ fn main() -> eframe::Result<()> {
         app = Box::new(InstallerApp { state });
     } else {
         // РЕЖИМ ЛАУНЧЕРА
-        let state = Arc::new(Mutex::new(LaunchState { status: LaunchStatus::Checking }));
+        let state = Arc::new(Mutex::new(LaunchState { status: LaunchStatus::Checking, update: None }));
         let app_dir = install_dir();
         {
             let state = state.clone();
             std::thread::spawn(move || launch_monitor(state, app_dir));
+        }
+        {
+            let state = state.clone();
+            std::thread::spawn(move || update_check_loop(state));
         }
         options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
