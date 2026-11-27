@@ -213,17 +213,39 @@ code {
   transition: width 0.3s linear;
 }
 .timeline-labels {
-  display: flex; justify-content: space-between;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
   font-size: 12px; color: var(--text-dim);
   font-family: 'JetBrains Mono', monospace;
-  margin-top: 8px;
+  margin-top: 6px;
 }
+.timeline-labels .seek-helpers { justify-content: center; }
 
 .controls-row {
-  display: flex; justify-content: space-between; align-items: center;
-  gap: 12px; flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  margin-top: 16px;
 }
-.btn-group { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.controls-spacer { min-width: 0; }
+.transport { display: flex; gap: 8px; align-items: center; justify-content: center; }
+.transport-sep {
+  width: 1px; height: 24px;
+  background: var(--hairline);
+  margin: 0 6px;
+}
+.utils { display: flex; gap: 8px; justify-content: flex-end; }
+.utils .btn { min-height: 32px; font-size: 12.5px; }
+.seek-helpers { display: inline-flex; gap: 6px; }
+.seek-btn {
+  padding: 2px 8px;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-family: 'JetBrains Mono', monospace;
+}
+.seek-btn:hover { color: var(--text); }
 
 .btn-circle {
   width: 44px; height: 44px;
@@ -412,7 +434,13 @@ code {
   display: flex; align-items: center; gap: 8px;
   overflow: hidden; flex: 1; min-width: 0;
 }
-.row-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.row-actions {
+  display: flex; gap: 4px; flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.15s ease-out;
+}
+.row-item:hover .row-actions { opacity: 1; }
+@media (hover: none) { .row-actions { opacity: 1; } }
 .row-actions .btn { padding: 4px 8px; min-height: 30px; font-size: 12px; }
 
 .library-row-main, .search-result-main { flex: 1; min-width: 0; overflow: hidden; }
@@ -692,6 +720,8 @@ select option { background: var(--surface-2); }
   .container { padding: 16px 12px 48px; }
 }
 @media (max-width: 550px) {
+  .controls-row { display: flex; flex-direction: column; gap: 12px; }
+  .transport { flex-wrap: wrap; }
   .player-layout { flex-direction: column; align-items: flex-start; }
   .cover-wrapper { width: 100%; height: auto; aspect-ratio: 2.4; }
   .grid-3x3 { grid-template-columns: repeat(2, 1fr); }

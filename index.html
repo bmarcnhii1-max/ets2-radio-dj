@@ -91,6 +91,10 @@
           </div>
           <div class="timeline-labels">
             <span id="currentTime">00:00</span>
+            <span class="seek-helpers">
+              <button class="btn ghost seek-btn" onclick="seekRelative(-15)" title="Назад 15 секунд">−15 с</button>
+              <button class="btn ghost seek-btn" onclick="seekRelative(15)" title="Вперёд 15 секунд">+15 с</button>
+            </span>
             <span id="durationTime">00:00</span>
           </div>
         </div>
@@ -100,16 +104,16 @@
     <canvas id="visualizer"></canvas>
 
     <div class="controls-row">
-      <div class="btn-group">
+      <div class="controls-spacer"></div>
+      <div class="btn-group transport">
         <button class="btn btn-circle" onclick="previousTrack()" title="Предыдущий трек (←)"><svg class="icon"><use href="#i-skip-back"/></svg></button>
         <button class="btn btn-circle primary" id="playPauseBtn" onclick="togglePause()" title="Пауза (Space)"><svg class="icon"><use href="#i-pause"/></svg></button>
         <button class="btn btn-circle" onclick="skipTrack()" title="Следующий трек (→)"><svg class="icon"><use href="#i-skip-forward"/></svg></button>
+        <span class="transport-sep"></span>
         <button class="btn btn-circle" id="likeBtn" onclick="toggleFavoriteCurrent()" title="В избранное (L)"><svg class="icon icon-stroke"><use href="#i-heart"/></svg></button>
         <button class="btn btn-circle" onclick="dislikeCurrentTrack()" title="Убрать и заменить (D)"><svg class="icon icon-stroke"><use href="#i-thumbs-down"/></svg></button>
-        <button class="btn btn-circle" onclick="seekRelative(-15)" title="-15 секунд"><svg class="icon"><use href="#i-rewind"/></svg></button>
-        <button class="btn btn-circle" onclick="seekRelative(15)" title="+15 секунд"><svg class="icon"><use href="#i-fast-forward"/></svg></button>
       </div>
-      <div class="btn-group">
+      <div class="btn-group utils">
         <button class="btn ghost" onclick="toggleLyrics()" title="Текст песни"><svg class="icon icon-stroke"><use href="#i-music"/></svg> Текст</button>
         <button class="btn ghost" id="testAudioBtn" onclick="toggleBrowserTest()"><svg class="icon icon-stroke"><use href="#i-headphones"/></svg> Тест звука</button>
       </div>
