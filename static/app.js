@@ -1274,6 +1274,7 @@ async function updateStatus() {
         }
       };
       setIfIdle('settingBitrate', data.config.bitrate);
+      setIfIdle('settingEq', data.config.eq_preset);
       const boostSlider = document.getElementById('settingBoostSlider');
       if (boostSlider && document.activeElement !== boostSlider) {
         const pct = Math.round((parseFloat(data.config.volume_boost) || 1) * 100);
@@ -1566,6 +1567,7 @@ async function deleteProfile(name) {
 async function updateSettings() {
   try {
     const bitrate = document.getElementById('settingBitrate').value;
+    const eq_preset = document.getElementById('settingEq').value;
     const volume_boost = (parseInt(document.getElementById('settingBoostSlider').value, 10) || 100) / 100;
     const cache_limit = document.getElementById('settingLimit').value;
     const discord_rpc = document.getElementById('discordRpcToggle').checked;
@@ -1574,7 +1576,7 @@ async function updateSettings() {
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bitrate, volume_boost, cache_limit, discord_rpc, cache_enabled })
+      body: JSON.stringify({ bitrate, eq_preset, volume_boost, cache_limit, discord_rpc, cache_enabled })
     });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить настройки');
@@ -1683,6 +1685,71 @@ updateStatus().then(() => {
   loadOwnPlaylists();
   loadStations();
   loadOAuthClient();
+  loadBlockedArtists();
   checkEts2Stream();
 });
 setInterval(updateStatus, 1000);
+
+/* ============ ЧЁРНЫЙ СПИСОК АРТИСТОВ ============ */
+
+async function loadBlockedArtists() {
+  const box = document.getElementById('blockedChips');
+  if (!box) return;
+  try {
+    const res = await fetch('/api/taste/blocked');
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось загрузить список');
+    box.innerHTML = '';
+    (data.blocked || []).forEach(item => {
+      const chip = document.createElement('span');
+      chip.className = 'playlist-chip';
+      chip.textContent = item.name;
+      const del = document.createElement('button');
+      del.className = 'btn ghost';
+      del.style.cssText = 'padding:0 4px; margin-left:4px; font-size:11px;';
+      del.title = 'Убрать из списка';
+      del.innerHTML = icon('x');
+      del.onclick = () => removeBlockedArtist(item.key);
+      chip.appendChild(del);
+      box.appendChild(chip);
+    });
+    if (!(data.blocked || []).length) {
+      box.innerHTML = '<span class="muted" style="font-size:12px;">Список пуст.</span>';
+    }
+  } catch (e) {
+    box.innerHTML = `<span class="error-text">${esc(e.message || e)}</span>`;
+  }
+}
+
+async function addBlockedArtist() {
+  const input = document.getElementById('blockedName');
+  const name = (input ? input.value : '').trim();
+  if (!name) return;
+  try {
+    const res = await fetch('/api/taste/block', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось добавить');
+    if (input) input.value = '';
+    showToast(data.already ? 'Артист уже в чёрном списке' : `${name} больше не будет играть`);
+    loadBlockedArtists();
+  } catch (e) {
+    showToast(e.message || 'Ошибка добавления');
+  }
+}
+
+async function removeBlockedArtist(key) {
+  try {
+    await fetch('/api/taste/unblock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key })
+    });
+    loadBlockedArtists();
+  } catch (e) {
+    showToast(e.message || 'Ошибка удаления');
+  }
+}

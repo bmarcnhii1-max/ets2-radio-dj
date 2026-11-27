@@ -74,6 +74,7 @@ app_config = {
     "cache_limit": 10,
     "bitrate": "128k",
     "volume_boost": "1.0",
+    "eq_preset": "off",
     "discord_rpc": False,
     "cache_enabled": False,  # стрим напрямую без записи на диск
 }
@@ -95,6 +96,24 @@ try:
     app_config["volume_boost"] = str(round(max(0.5, min(2.0, float(app_config.get("volume_boost", "1.0")))), 2))
 except (TypeError, ValueError):
     app_config["volume_boost"] = "1.0"
+if app_config.get("eq_preset") not in {"off", "road", "night", "bass"}:
+    app_config["eq_preset"] = "off"
+
+EQ_CHAINS = {
+    # под шум дороги: срезаем гул, поднимаем бас и разборчивость голоса
+    "road": "highpass=f=70,bass=g=4,treble=g=2",
+    # ночью тихие и громкие места выравниваются, скачков громкости нет
+    "night": "acompressor=threshold=-25dB:ratio=3:attack=50:release=250",
+    "bass": "bass=g=6",
+}
+
+def eq_filter_chain():
+    return EQ_CHAINS.get(app_config.get("eq_preset", "off"), "")
+
+def volume_af():
+    boost = app_config.get("volume_boost", "1.0")
+    chain = eq_filter_chain()
+    return f"volume={boost}" + ("," + chain if chain else "")
 
 def atomic_json_dump(path, data, indent=2):
     """Атомарная запись JSON через временный файл: при сбое/гонке файл не портится."""
@@ -507,7 +526,6 @@ def play_station_loop(station, restarts=0):
     Блокирует поток (вызывается из dj_thread). Очередь YouTube не трогает."""
     global station_state, current_proc
     bitrate = app_config.get("bitrate", "128k")
-    boost = app_config.get("volume_boost", "1.0")
     ff_log_path = os.path.join(CACHE_DIR, 'ffmpeg_last.log')
 
     cmd = [
@@ -517,7 +535,7 @@ def play_station_loop(station, restarts=0):
         '-rw_timeout', '15000000',
         '-probesize', '65536', '-analyzeduration', '500000',
         '-i', station["url"],
-        '-af', f'volume={boost}',
+        '-af', volume_af(),
         '-f', 'mp3', '-acodec', 'libmp3lame', '-b:a', bitrate,
         '-ar', '44100', '-ac', '2',
         'pipe:1'
@@ -667,6 +685,7 @@ def fill_queue_after_dismissal(generation, seed_vid, seed_artist):
     # Слабый пересорт по вкусовому профилю: свои артисты — вперёд,
     # порядок внутри одинаковых весов остаётся перемешанным
     try:
+        candidates = [c for c in candidates if not artist_blocked(active_profile_name, c.get("artist") or "")]
         candidates.sort(key=lambda p: -score_candidate_pick(active_profile_name, p)[0])
     except Exception:
         pass
@@ -1396,6 +1415,53 @@ def get_taste_summary(profile_name, loved_n=4, skipped_n=3):
     loved = sorted(((k, v) for k, v in artists.items() if v >= 1.0), key=lambda x: -x[1])[:loved_n]
     skipped = sorted(((k, v) for k, v in artists.items() if v <= -2.0), key=lambda x: x[1])[:skipped_n]
     return {"loved": [k for k, _ in loved], "skipped": [k for k, _ in skipped]}
+
+# --- ЧЁРНЫЙ СПИСОК АРТИСТОВ ---
+# Сильнее дизлайка: артиста из списка радио никогда не поставит —
+# ни в сетке, ни в очереди, ни в аварийном пополнении.
+
+def artist_blocked(profile_name, artist):
+    key = _norm_artist_key(artist)
+    if not key:
+        return False
+    with taste_lock:
+        prof = taste_store.get("profiles", {}).get(profile_name) or {}
+        return key in (prof.get("blocked") or {})
+
+def get_blocked_artists(profile_name):
+    with taste_lock:
+        prof = taste_store.get("profiles", {}).get(profile_name) or {}
+        blocked = dict(prof.get("blocked") or {})
+    return [{"key": k, "name": v} for k, v in sorted(blocked.items(), key=lambda x: x[1].lower())]
+
+def block_artist(profile_name, name):
+    key = _norm_artist_key(name)
+    display = str(name or "").strip()
+    if not key or not display:
+        return False
+    with taste_lock:
+        prof = taste_store.setdefault("profiles", {}).setdefault(profile_name, {"artists": {}, "updated": 0})
+        blocked = prof.setdefault("blocked", {})
+        if key in blocked:
+            return False
+        blocked[key] = display
+        prof["updated"] = time.time()
+        save_taste_store()
+    return True
+
+def unblock_artist(profile_name, key):
+    key = str(key or "").strip().lower()
+    if not key:
+        return False
+    with taste_lock:
+        prof = taste_store.get("profiles", {}).get(profile_name) or {}
+        blocked = prof.get("blocked") or {}
+        if key not in blocked:
+            return False
+        blocked.pop(key)
+        prof["updated"] = time.time()
+        save_taste_store()
+    return True
 
 def taste_on_skip():
     """Сигнал «дальше» с текущего трека: почти мгновенный скип роняет артиста,
@@ -2174,9 +2240,10 @@ def dj_thread():
                                     return False
                                 akey = _norm_artist_key(rartist)
                                 with state_lock:
-                                    blocked = rvid in dismissed_vids
+                                    blocked_vid = rvid in dismissed_vids
                                 if (not rvid or rvid in known
-                                        or blocked
+                                        or blocked_vid
+                                        or artist_blocked(active_profile_name, rartist)
                                         or is_generic_chart_track(rtitle, rartist)): 
                                     return False
                                 known.add(rvid)
@@ -2206,7 +2273,8 @@ def dj_thread():
                                 for r in radio.get("tracks", []):
                                     p = format_track_pick(r)
                                     if p and not is_generic_chart_track(p.get("title") or "", p.get("artist") or "") \
-                                            and not is_non_music_video(p.get("title") or "", p.get("artist") or ""):
+                                            and not is_non_music_video(p.get("title") or "", p.get("artist") or "") \
+                                            and not artist_blocked(active_profile_name, p.get("artist") or ""):
                                         # Вкусовой профиль решает, кто попадёт в очередь первым
                                         s, _ = score_candidate_pick(active_profile_name, p)
                                         scored.append((s + random.uniform(0.0, 0.5), p))
@@ -2321,7 +2389,6 @@ def dj_thread():
                             break
 
                         bitrate = app_config.get("bitrate", "128k")
-                        boost = app_config.get("volume_boost", "1.0")
 
                         cmd = [
                             'ffmpeg',
@@ -2341,7 +2408,7 @@ def dj_thread():
                             '-ss', str(current_seek),
                             '-re',
                             '-i', input_source,
-                            '-af', f'volume={boost}',
+                            '-af', volume_af(),
                             '-f', 'mp3',
                             '-acodec', 'libmp3lame',
                             '-b:a', bitrate,
@@ -2501,7 +2568,7 @@ def dj_thread():
                         rvid = r.get("videoId")
                         rtitle = r.get("title", "")
                         rartist = (r.get("artists", [{}])[0].get("name", "") if r.get("artists") else "")
-                        if rvid and rvid not in played_vids and rvid not in dismissed_vids and not is_non_music_video(rtitle, rartist):
+                        if rvid and rvid not in played_vids and rvid not in dismissed_vids and not is_non_music_video(rtitle, rartist) and not artist_blocked(active_profile_name, rartist):
                             emergency_tracks.append({
                                 "videoId": rvid,
                                 "title": rtitle,
@@ -2515,7 +2582,7 @@ def dj_thread():
                 if not emergency_tracks:
                     pool = get_oauth_liked_songs(limit=30) or get_persisted_history(limit=30)
                     for item in pool:
-                        if item.get("videoId") and item.get("videoId") not in played_vids and item.get("videoId") not in dismissed_vids and not is_non_music_video(item.get("title", ""), item.get("artist", "")): 
+                        if item.get("videoId") and item.get("videoId") not in played_vids and item.get("videoId") not in dismissed_vids and not is_non_music_video(item.get("title", ""), item.get("artist", "")) and not artist_blocked(active_profile_name, item.get("artist", "")):
                             emergency_tracks.append({
                                 "videoId": item["videoId"],
                                 "title": item.get("title", "Трек"),
@@ -3169,6 +3236,8 @@ def build_home_picks(base_picks, seed_vids, exclude_recent=True):
                 if p and not is_generic_chart_track(p["title"], p["artist"]) and not is_non_music_video(p["title"], p["artist"]):
                     if p.get("videoId") in recent_vids:
                         continue  # свіжість: не рекомендуємо щойно прослухане
+                    if artist_blocked(active_profile_name, p["artist"]):
+                        continue  # чёрный список: артист никогда не попадает в сетку
                     wave.append(p)
             random.shuffle(wave)  # різні сиди дають різні старти при кожному оновленні
             return wave
@@ -3665,6 +3734,31 @@ def account_like():
     if account_message and not account_ok:
         result["message"] = account_message
     return jsonify(result)
+
+# --- ЧЁРНЫЙ СПИСОК АРТИСТОВ (API) ---
+
+@app.route('/api/taste/blocked')
+def taste_blocked_list():
+    return jsonify({"ok": True, "blocked": get_blocked_artists(active_profile_name), "profile": active_profile_name})
+
+@app.route('/api/taste/block', methods=['POST'])
+def taste_block():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or '').strip()
+    if not name:
+        return jsonify({"ok": False, "error": "Укажи имя артиста"}), 400
+    if block_artist(active_profile_name, name):
+        clear_picks_cache()
+        return jsonify({"ok": True, "blocked": get_blocked_artists(active_profile_name)})
+    return jsonify({"ok": True, "blocked": get_blocked_artists(active_profile_name), "already": True})
+
+@app.route('/api/taste/unblock', methods=['POST'])
+def taste_unblock():
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or '').strip()
+    if unblock_artist(active_profile_name, key):
+        clear_picks_cache()
+    return jsonify({"ok": True, "blocked": get_blocked_artists(active_profile_name)})
 
 @app.route('/api/history')
 def get_history_endpoint():
@@ -4444,6 +4538,13 @@ def update_config():
         v = max(0.5, min(2.0, v))
         boost_changed = abs(float(app_config.get("volume_boost", "1.0")) - v) > 0.001
         app_config["volume_boost"] = str(round(v, 2))
+    eq_changed = False
+    if "eq_preset" in data:
+        preset = str(data["eq_preset"])
+        if preset not in {"off", "road", "night", "bass"}:
+            return jsonify({"ok": False, "error": "eq_preset должен быть одним из: off, road, night, bass"}), 400
+        eq_changed = app_config.get("eq_preset", "off") != preset
+        app_config["eq_preset"] = preset
     cache_was = bool(app_config.get("cache_enabled", False))
     if "cache_enabled" in data:
         app_config["cache_enabled"] = bool(data["cache_enabled"])
@@ -4457,7 +4558,7 @@ def update_config():
     # позиции через штатный seek-механизм — но с дебаунсом 1.5с, чтобы
     # перетаскивание ползунка давало ОДИН перезапуск, а не серию.
     global boost_restart_timer
-    if (boost_changed or cache_was != bool(app_config.get("cache_enabled", False))) and current_proc and not current_track_info.get("is_station"):
+    if (boost_changed or eq_changed or cache_was != bool(app_config.get("cache_enabled", False))) and current_proc and not current_track_info.get("is_station"):
         with boost_restart_lock:
             if boost_restart_timer:
                 boost_restart_timer.cancel()
