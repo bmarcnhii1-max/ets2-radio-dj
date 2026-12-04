@@ -1,29 +1,31 @@
-fix(stream): stop 2-minute freezes on stale URLs; launcher gets a logs window
+fix(launcher): explorer opens the right folder, tray commands work hidden, server dies with the launcher
 
-Root cause of "radio hangs with no sound", found in the user's server.log
-(Break: not chunk ... poll=None after 133-170 s):
+Three bugs from the report:
 
-- ffmpeg was started with -reconnect/-reconnect_streamed/-reconnect_at_eof.
-  Measured on a stalled HTTP source: with reconnect flags a dead stream
-  returns after 119 s, without them after 5 s. -rw_timeout 15 s was never
-  honoured because reconnect restarted the read forever.
-  -> reconnect flags removed for both tracks and stations; a dead URL now
-  fails in seconds and dj_thread takes a fresh one from the current position
-  (that retry path already existed).
-- -rw_timeout lowered 15 s -> 6 s.
-- stall watchdog thread per ffmpeg build: if no audio for 8 s the process is
-  killed, so the outer loop rebuilds instead of waiting minutes.
-- the debug line now prints stalled=True so the log is readable.
+1. "Папка установки" opened an empty C:\Users\<user>\AppData\Local
+   explorer received the path WITH manual quotes, and std::process::Command
+   escapes them again, so explorer saw literal quotes and fell back to the
+   parent directory. Now the path is passed as a plain argument (Rust quotes
+   it itself) with a cmd/start fallback.
 
-Launcher:
-- "Логи" button: log viewer window with refresh, copy, colouring of
-  ERROR/WARN/[OK] and auto-scroll to the end.
-- "Закрыть" button next to it (hides to tray).
-- "Папка установки" passed the path unquoted to explorer.exe, which parses
-  it as a list and opens an empty parent folder (the reported empty
-  "C:\Users\<user>\AppData\Local" window). Now quoted via proc::open_folder,
-  with a fallback to the parent when the folder is missing.
+2. Tray "Открыть панель" did nothing
+   tray menu events were only consumed inside the egui update loop, which
+   stops repainting when the window is hidden to tray. Commands now go to a
+   queue drained by a background tray_worker thread; "show window" is
+   forwarded to the UI via Runtime.show_requested.
+   Opening URLs also moved from "cmd /c start" (silently fails when called
+   from the tray) to rundll32 url.dll,FileProtocolHandler, with cmd fallback.
 
-Verified: new flags return in 15 s instead of 119 s on a stalled source;
-installed server streams real audio (90 KB / 5 s at 128 kbps); launcher
-renders the new buttons; folder opens correctly.
+3. The server outlived the launcher
+   pythonw was spawned detached, so closing or killing the launcher left the
+   server holding port 5000, and the next start could not bind.
+   spawn_server now keeps the Child handle and assigns it to a Job Object
+   with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so Windows kills the server with
+   the launcher even on a hard kill. Quit/Restart use shutdown_server().
+
+Also: server stdout/stderr always go to server.log (needed for the log
+window), PYTHONUNBUFFERED=1 so lines appear immediately.
+
+Verified: explorer window title is ETS2RadioDJ, rundll32 opens the panel in
+Chrome, launcher force-killed -> pythonw gone and port 5000 free, restarting
+the launcher brings the server back as its child.

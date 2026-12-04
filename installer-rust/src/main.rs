@@ -124,6 +124,8 @@ struct Runtime {
     status: ServerStatus,
     update: Option<String>,
     minimized_to_tray: bool,
+    // Выставил поток трея -> UI должен показать окно
+    show_requested: bool,
 }
 
 // ===================== УСТАНОВКА =====================
@@ -610,25 +612,27 @@ struct LauncherApp {
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(700));
+        ctx.request_repaint_after(Duration::from_millis(300));
 
+        // Трей попросил показать окно (в т.ч. когда приложение свёрнуто)
+        {
+            let mut rt = self.rt.lock().unwrap();
+            if rt.show_requested {
+                rt.show_requested = false;
+                rt.minimized_to_tray = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
+        // Только Show требует команд окна; остальное обрабатывает фоновый
+        // поток (см. tray_worker ниже), потому что когда окно скрыто в трей,
+        // egui почти не перерисовывается и этот цикл не успевает за меню.
         while let Ok(cmd) = self.rx.try_recv() {
-            match cmd {
-                TrayCmd::Show => {
-                    self.rt.lock().unwrap().minimized_to_tray = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayCmd::OpenPanel => proc::open_url("http://127.0.0.1:5000"),
-                TrayCmd::Restart => proc::kill_server(),
-                TrayCmd::ToggleAutostart => {
-                    if proc::autostart_enabled() { proc::disable_autostart(); }
-                    else { let _ = proc::enable_autostart(&local_app_dir()); }
-                }
-                TrayCmd::Quit => {
-                    proc::kill_server();
-                    std::process::exit(0);
-                }
+            if let TrayCmd::Show = cmd {
+                self.rt.lock().unwrap().minimized_to_tray = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
 
@@ -771,6 +775,39 @@ impl eframe::App for LauncherApp {
     }
 }
 
+// ===================== ФОНОВЫЙ ОБРАБОТЧИК ТРЕЯ =====================
+// Отдельный поток: меню трея работает, даже когда окно скрыто.
+// Show отдаём в UI через канал надзора (флаг в Runtime), остальное делаем здесь.
+fn tray_worker(app_dir: PathBuf, rt: Arc<Mutex<Runtime>>) {
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        // канал трея опрашивается через глобальный обработчик → очередь в tray.rs
+        if let Some(cmd) = tray::take_command() {
+            match cmd {
+                TrayCmd::Show => {
+                    rt.lock().unwrap().show_requested = true;
+                }
+                TrayCmd::OpenPanel => proc::open_url("http://127.0.0.1:5000"),
+                TrayCmd::Restart => {
+                    proc::kill_server();
+                    let _ = proc::spawn_server(&app_dir);
+                }
+                TrayCmd::ToggleAutostart => {
+                    if proc::autostart_enabled() {
+                        proc::disable_autostart();
+                    } else {
+                        let _ = proc::enable_autostart(&app_dir);
+                    }
+                }
+                TrayCmd::Quit => {
+                    proc::shutdown_server();
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+}
+
 // ===================== ТОЧКА ВХОДА =====================
 
 fn main() -> eframe::Result<()> {
@@ -803,6 +840,7 @@ fn main() -> eframe::Result<()> {
         status: ServerStatus::Checking,
         update: None,
         minimized_to_tray: false,
+        show_requested: false,
     }));
     {
         let rt = rt.clone();
@@ -812,6 +850,12 @@ fn main() -> eframe::Result<()> {
     {
         let rt = rt.clone();
         std::thread::spawn(move || update_check(rt));
+    }
+    {
+        // Обработчик меню трея не зависит от перерисовки окна
+        let rt = rt.clone();
+        let d = app_dir.clone();
+        std::thread::spawn(move || tray_worker(d, rt));
     }
     let tray_handle = tray::build(app_dir.clone(), proc::autostart_enabled());
     // Трей живёт всё время работы лаунчера; статус в меню обновляет поток ниже.

@@ -2,6 +2,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -60,6 +61,104 @@ pub fn server_up() -> bool {
 }
 
 /// Запуск сервера в фоне: pythonw, без окна, отвязан от родителя.
+/// Дочерний процесс сервера: держим handle, чтобы убить его вместе с лаунчером.
+static SERVER_CHILD: Mutex<Option<(u32, Option<std::process::Child>)>> = Mutex::new(None);
+
+
+// ---------- Job Object: сервер умирает вместе с лаунчером ----------
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: когда закрывается последний handle джобы
+// (в т.ч. аварийное завершение лаунчера), Windows убивает все процессы внутри.
+// Без этого pythonw переживал закрытие лаунчера и держал порт 5000.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct BasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        f: u64,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut std::ffi::c_void, name: *const u16) -> isize;
+        fn SetInformationJobObject(job: isize, class: u32, info: *const std::ffi::c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+
+    pub struct Job(isize);
+
+    impl Job {
+        pub fn create() -> Option<Job> {
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if h == 0 {
+                    return None;
+                }
+                let mut info: ExtendedLimit = std::mem::zeroed();
+                info.basic.limit_flags = KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    EXTENDED_LIMIT_INFORMATION,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<ExtendedLimit>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(h);
+                    return None;
+                }
+                Some(Job(h))
+            }
+        }
+
+        pub fn assign(&self, child: &std::process::Child) -> bool {
+            unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as isize) != 0 }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+static SERVER_JOB: Mutex<Option<job::Job>> = Mutex::new(None);
+
 pub fn spawn_server(app_dir: &Path) -> Result<(), String> {
     if server_up() {
         return Ok(());
@@ -67,26 +166,63 @@ pub fn spawn_server(app_dir: &Path) -> Result<(), String> {
     let (prog, mut args) = pythonw().ok_or("Python не найден (нужен python.org или Store)")?;
     args.push(app_dir.join("server.py").to_string_lossy().to_string());
     let argrefs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    // Лог всегда пишем в файл: pythonw не открывает консоль, а print() иначе
+    // теряется и в трее было нечего показать.
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(app_dir.join("server.log"))
+        .map_err(|e| format!("log: {}", e))?;
     let mut cmd = Command::new(&prog);
     cmd.args(&argrefs)
         .current_dir(app_dir)
         .env("RADIO_CACHE_DIR", app_dir.join("cache"))
+        .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    // stdout/stderr в nul: pythonw их и так не открывает, но при "py -3" нужен
-    // файл, иначе Python падает при print()
-    if prog != "pythonw" {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(app_dir.join("server.log"))
-            .map_err(|e| format!("log: {}", e))?;
-        cmd.stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log);
+    let child = cmd.spawn().map_err(|e| format!("{}: {}", prog, e))?;
+    let pid = child.id();
+    // Привязываем сервер к Job Object лаунчера: если лаунчер исчезнет
+    // (закрытие, крах, диспетчер задач), Windows убьёт pythonw сама.
+    #[cfg(windows)]
+    {
+        if let Ok(mut slot) = SERVER_JOB.lock() {
+            if slot.is_none() {
+                *slot = job::Job::create();
+            }
+            if let Some(j) = slot.as_ref() {
+                let assigned = j.assign(&child);
+                if !assigned {
+                    println!("[launcher] job assign failed: {}", std::io::Error::last_os_error());
+                }
+            } else {
+                println!("[launcher] job create failed: {}", std::io::Error::last_os_error());
+            }
+        }
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("{}: {}", prog, e))
+    if let Ok(mut slot) = SERVER_CHILD.lock() {
+        *slot = Some((pid, Some(child)));
+    }
+    Ok(())
+}
+
+/// Наш ли это процесс сервера (тот, что мы сами запустили).
+pub fn our_server_pid() -> Option<u32> {
+    SERVER_CHILD.lock().ok().and_then(|s| s.as_ref().map(|(pid, _)| *pid))
+}
+
+/// Остановить сервер: сначала своего ребёнка, иначе по PID на порту 5000.
+pub fn shutdown_server() {
+    // child kill
+    if let Ok(mut slot) = SERVER_CHILD.lock() {
+        if let Some((_, Some(mut child))) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    kill_server();
 }
 
 pub fn kill_server() {
@@ -103,10 +239,15 @@ pub fn kill_server() {
 }
 
 pub fn open_url(url: &str) {
-    let _ = hidden("cmd", &["/c", "start", "", url])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // cmd /c start с CREATE_NO_WINDOW иногда молча не открывает окно (особенно
+    // при вызове из трея, когда нет активного консольного родителя).
+    // Rundll32 идёт через ShellExecute и всегда создаёт новое окно браузера.
+    if run_hidden("rundll32", &["url.dll,FileProtocolHandler", url]).unwrap_or(1) != 0 {
+        let _ = hidden("cmd", &["/c", "start", "", url])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -237,14 +378,28 @@ pub fn tail_log(app_dir: &Path, n: usize) -> Vec<String> {
 /// explorer.exe разбирает путь как список и показывает пустой родительский каталог
 /// (симптом: окно «C:\Users\<user>\AppData\Local» без файлов).
 pub fn open_folder(dir: &Path) {
-    let path = dir.to_string_lossy().to_string();
-    // explorer /select, — путь должен существовать; иначе откроем родителя
-    let target = if dir.exists() { path.clone() } else {
-        dir.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or(path.clone())
+    // ВАЖНО: НЕ оборачивать в кавычки вручную. std::process::Command сам
+    // экранирует аргумент, и explorer получает "\"C:\\...\\ETS2RadioDJ\\"" — с
+    // буквальными кавычками внутри, из-за чего открывает пустой родительский
+    // каталог (ровно то окно AppData\Local, которое было в баг-репорте).
+    let target = if dir.exists() {
+        dir.to_path_buf()
+    } else {
+        dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf())
     };
-    let quoted = format!("\"{target}\"");
-    let _ = hidden("explorer.exe", &[quoted.as_str()])
+    let arg = target.to_string_lossy().to_string();
+    let ok = Command::new("explorer.exe")
+        .arg(&arg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok();
+    if !ok {
+        // fallback: ShellExecute через cmd (нужен, если explorer в PATH не виден)
+        let _ = hidden("cmd", &["/c", "start", "", &arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
