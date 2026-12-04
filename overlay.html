@@ -188,17 +188,16 @@ async function update() {
 
 
     const row = document.getElementById('progressRow');
-    if (isStation) {
+    // duration_known=false: сервер отдаёт фиктивные 180с — шкала по ним врёт
+    const durKnown = t.duration_known !== false && !!t.duration;
+    if (isStation || !durKnown) {
       row.style.visibility = 'hidden';
     } else {
       row.style.visibility = '';
-      const dur = t.duration || 0;
+      const dur = t.duration;
       const cur = t.current_time || 0;
-      document.getElementById('fill').style.width = dur
-        ? Math.min(100, (cur / dur) * 100) + '%'
-        : '0%';
-      document.getElementById('timeLabel').textContent =
-        fmt(cur) + ' / ' + (dur ? fmt(dur) : '--:--');
+      document.getElementById('fill').style.width = Math.min(100, (cur / dur) * 100) + '%';
+      document.getElementById('timeLabel').textContent = fmt(cur) + ' / ' + fmt(dur);
     }
   } catch (e) {
     document.getElementById('track').textContent = 'Сервер недоступен';

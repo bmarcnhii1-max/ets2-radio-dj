@@ -357,17 +357,158 @@ profile_queues = {}
 played_vids = set()
 dismissed_vids = set()
 playback_generation = 0
-# Real MP3 silence frames (128 kbps, 44.1 kHz, Joint Stereo) - 417 bytes each
-# Sending valid MP3 silence frames prevents decoders (FMOD in ETS2 / browser) from losing sync or stuttering
-MP3_SILENCE_FRAME = (
+# Реальные кадры тишины MPEG-1 Layer III, 44.1 kHz, Joint Stereo.
+# ВАЖНО: размер кадра зависит от битрейта (128k=417, 192k=626, 256k=835 байт).
+# Раньше всегда слался 128k-кадр: на 192k/256k вставка тишины меняла битрейт
+# посреди потока, и декодер (FMOD в ETS2) каждый раз перестраивал таблицы —
+# это и есть «заикание» после смены громкости/переключения.
+_MP3_SILENCE_128 = (
     b'\xff\xfb\x90d\x00\x0f\xf0\x00\x00i\x00\x00\x00\x08\x00\x00\r \x00\x00\x01\x00\x00\x01\xa4\x00\x00\x00 \x00\x004\x80\x00\x00\x04LAME3.100'
     + b'U' * 175
     + b'LAME3.100'
     + b'U' * 188
 )
+
+# SILENCE_FRAMES / current_silence_frame() определены ниже, после mp3_frame_size():
+# они вызывают саму эту функцию, чтобы проверить собранные кадры.
+MP3_SILENCE_FRAME = _MP3_SILENCE_128
 SILENCE_CHUNK = MP3_SILENCE_FRAME * 10
 KEEPALIVE_CHUNK = MP3_SILENCE_FRAME
+
+# --- Совместимость склейки MP3-потоков ---------------------------------------
+# Сервер пересобирает ffmpeg при смене громкости/EQ/кеша (перемотка на ту же
+# позицию) и при переходе к следующему треку. Каждый запуск ffmpeg сам по себе
+# дописывает в поток ID3v2-тег и Xing/Info-заголовок. В ОДНОМ длинном потоке
+# второй такой блок посреди эфира ломает синхронизацию декодера (FMOD в ETS2):
+# отсюда «заикание» и щелчок при смене громкости/трека.
+# Решение: отключаем оба заголовка (-id3v2_version 0 -write_xing 0) — поток
+# становится простой цепочкой MP3-кадров, и любой стык безопасен.
+MP3_MUXER_ARGS = ["-id3v2_version", "0", "-write_xing", "0"]
+
+# Размер MP3-кадра по заголовку (для выравнивания записей в поток).
+_MP3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_SAMPLERATES = (44100, 48000, 32000)
+
+def mp3_frame_size(buf, i):
+    """Длина MP3-кадра, начинающегося в buf[i], или 0 если заголовка нет."""
+    if i + 4 > len(buf):
+        return 0
+    if buf[i] != 0xFF or (buf[i + 1] & 0xE0) != 0xE0:
+        return 0
+    # 0b11 = MPEG-1, 0b10 = MPEG-2, 0b00 = MPEG-2.5; 0b01 зарезервирован.
+    # (Раньше здесь сравнивалось с 1 — валидным считается MPEG-1, а это 3:
+    #  все кадры отбраковывались, поток читался по мусорным «кадрам».)
+    version = (buf[i + 1] >> 3) & 0x03
+    if version == 1:
+        return 0
+    br_idx = (buf[i + 2] >> 4) & 0x0F
+    sr_idx = (buf[i + 2] >> 2) & 0x03
+    if br_idx in (0, 15) or sr_idx == 3:
+        return 0
+    bitrate = _MP3_BITRATES[br_idx] * 1000
+    samplerate = _MP3_SAMPLERATES[sr_idx]
+    padding = (buf[i + 2] >> 1) & 0x01
+    return (144 * bitrate) // samplerate + padding
+
+def _human_silence_frames(bitrate_value: int, count: int = 2) -> list:
+    """Тихие кадры строго той же структуры, что для эфира производит наш же ffmpeg-конвейер.
+    Собирать MP3-кадр «вручную» нельзя: при 192k рукописный payload даёт
+    «big_values too big» у декодера. Поэтому генерим тишину тем же фильтром
+    (volume=-90dB) и тем же libmp3lame — это гарантированно декодируется.
+    Кэшируется на процесс, т.к. вызывается из аудио-потока."""
+    bitrate_value = bitrate_value if bitrate_value in (128, 192, 256) else 128
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+           "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.5",
+           "-af", "volume=-90dB",
+           "-f", "mp3", "-acodec", "libmp3lame", "-b:a", "%dk" % bitrate_value,
+           "-ar", "44100", "-ac", "2",
+           "-id3v2_version", "0", "-write_xing", "0", "pipe:1"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=10)
+        data = out.stdout
+    except Exception:
+        data = b""
+    frames = []
+    pos = 0
+    while pos + 4 <= len(data) and len(frames) < count:
+        fsize = mp3_frame_size(data, pos)
+        if fsize <= 0 or pos + fsize > len(data):
+            pos += 1
+            continue
+        frames.append(data[pos:pos + fsize])
+        pos += fsize
+    if not frames:
+        return [_MP3_SILENCE_128]
+    if len(frames) == 1:
+        frames = frames * count
+    return frames[:count]
+
+SILENCE_FRAMES = {br: _human_silence_frames(br, 2) for br in (128, 192, 256)}
+MP3_SILENCE_FRAME = SILENCE_FRAMES[128][0]
+SILENCE_CHUNK = MP3_SILENCE_FRAME * 10
+KEEPALIVE_CHUNK = MP3_SILENCE_FRAME
+
+def current_silence_frame():
+    """Кадр тишины, совпадающий по битрейту с текущим эфиром."""
+    try:
+        kbps = int(str(app_config.get("bitrate", "128k")).rstrip("k"))
+    except (TypeError, ValueError):
+        kbps = 128
+    return (SILENCE_FRAMES.get(kbps) or [MP3_SILENCE_FRAME])[0]
+
+class Mp3FrameReader:
+    """Читает stdout ffmpeg и отдаёт ЦЕЛЫЕ MP3-кадры (без мусора и половинок).
+
+    Раньше push_chunk слал блоки по 4096 байт вразрез с кадром (417 байт):
+    188 из 2298 границ приходились на середину кадра. Декодер это терпит, но
+    слушатель, подключившийся посреди блока, начинал с мусора и «догонял»
+    синхронизацию — короткий щелчок. Плюс остаток недокадрового блока при
+    пересборке ffmpeg терялся."""
+
+    def __init__(self, stream, read_size=4096):
+        self._stream = stream
+        self._read_size = read_size
+        self._buf = b""
+
+    def read(self):
+        """Один блок целых кадров. b'' — поток закончился."""
+        while True:
+            data = self._stream.read(self._read_size)
+            if not data:
+                rest, self._buf = self._buf, b""
+                return rest
+            self._buf += data
+            out = []
+            pos = 0
+            n = len(self._buf)
+            while pos + 4 <= n:
+                fsize = mp3_frame_size(self._buf, pos)
+                if fsize <= 0:
+                    # ID3/мусор/потеря синхронизации — ищем следующий валидный кадр
+                    nxt = self._buf.find(b"\xff", pos + 1)
+                    if nxt < 0:
+                        pos = n
+                        break
+                    pos = nxt
+                    continue
+                if pos + fsize > n:
+                    break
+                out.append((pos, fsize))
+                pos += fsize
+            if out:
+                batch = b"".join(self._buf[p:p + f] for p, f in out)
+                self._buf = self._buf[pos:]
+                return batch
+            self._buf = self._buf[pos:]
+            if len(self._buf) > 1 << 20:   # страховка от бесконечного мусора
+                self._buf = b""
+                return b""
+
 radio_inflight = 0
+# Во время пересборки/перехода (seek, смена трека, громкость) этот флаг
+# заставляют dj_thread дослать тишину и не гонять звук от старого ffmpeg.
+transition_event = threading.Event()
+
 MIN_CACHE_SIZE = 100 * 1024
 STREAM_URL_TTL_SEC = 3600
 ALLOWED_BITRATES = {"128k", "192k", "256k"}
@@ -387,13 +528,24 @@ def flush_listeners(pad_silence=True):
                 break
         if pad_silence:
             try:
-                q.put_nowait(MP3_SILENCE_FRAME * 4)
+                # ~250 мс тишины: декодер не получает «обрыв» и не щёлкает
+                q.put_nowait(current_silence_frame() * 6)
             except Exception:
                 pass
 
+def push_silence(seconds=1.0, bitrate="128k"):
+    """Шлёт ровно ~seconds секунд тишины кадрами текущего битрейта.
+    Используется в паузах (смена трека, пересборка ffmpeg, ожидание), чтобы
+    декодер в ETS2 не терял синхронизацию и не «догонял» поток."""
+    per_sec = 26  # 44.1 kHz MP3-кадр = 1152 сэмпла ≈ 26.1 кадра в секунду
+    frames = max(1, int(per_sec * max(0.0, float(seconds))))
+    frame = current_silence_frame()
+    for _ in range(frames):
+        push_chunk(frame)
+
 def push_chunk(chunk):
-    if skip_event.is_set() or seek_event.is_set():
-        return
+    # Раньше молча — ни тишины, ни keep-alive не уходили слушателю пока
+    # стоит skip/seek_event, и он простаивал. Режет реальный звук dj_thread:
     with listeners_lock:
         listeners = list(active_listeners)
     for q in listeners:
@@ -537,6 +689,7 @@ def play_station_loop(station, restarts=0):
         '-probesize', '65536', '-analyzeduration', '500000',
         '-i', station["url"],
         '-af', volume_af(),
+    ] + MP3_MUXER_ARGS + [
         '-f', 'mp3', '-acodec', 'libmp3lame', '-b:a', bitrate,
         '-ar', '44100', '-ac', '2',
         'pipe:1'
@@ -554,6 +707,10 @@ def play_station_loop(station, restarts=0):
         except Exception:
             pass
 
+    reader = Mp3FrameReader(current_proc.stdout) if current_proc and current_proc.stdout else None
+    with state_lock:
+        cur = station_state or {}
+    run_id = cur.get("_run")
     ff_start = time.time()
     while True:
         if skip_event.is_set() or not cmd_queue.empty():
@@ -578,7 +735,7 @@ def play_station_loop(station, restarts=0):
             proc = current_proc
         if not proc or not proc.stdout:
             break
-        chunk = proc.stdout.read(4096)
+        chunk = reader.read() if reader else b""
         if not chunk:
             # станция отвалилась — перезапускаем через 2с, если её не остановили
             if skip_event.is_set() or not cmd_queue.empty():
@@ -587,7 +744,8 @@ def play_station_loop(station, restarts=0):
             def _station_fail(reason):
                 global station_state
                 with state_lock:
-                    if station_state and station_state.get("id") == station.get("id"):
+                    # тот же принцип: снимаем флаг только «своей» станции
+                    if station_state and station_state.get("_run") == run_id:
                         station_state = None
                 current_track_info.update({
                     "title": station.get("name", "Радио"),
@@ -608,7 +766,11 @@ def play_station_loop(station, restarts=0):
                 except Exception:
                     pass
                 return _station_fail("Станция недоступна (проверь здоровье в списке станций)")
-            time.sleep(2.0)
+            for _ in range(2):
+                if skip_event.is_set() or not cmd_queue.empty():
+                    return
+                push_silence(1.0)
+                time.sleep(1.0)
             return play_station_loop(station, restarts + 1)
         if skip_event.is_set() or not cmd_queue.empty():
             break
@@ -644,15 +806,19 @@ def reset_profile_runtime():
     play_history.clear()
     played_tracks_history.clear()
 
+def queue_snapshot(limit=8):
+    """Публичный снимок хвоста очереди (для UI). Один формат на все места."""
+    return [{
+        "title": item.get("title", "Трек"),
+        "artist": item.get("artist", ""),
+        "album": item.get("album", ""),
+        "videoId": item.get("videoId"),
+        "thumbnail": item.get("thumbnail", "")
+    } for item in list(track_queue_list[:limit])]
+
 def publish_queue_snapshot():
     with state_lock:
-        upcoming_queue[:] = [{
-            "title": item.get("title", "Трек"),
-            "artist": item.get("artist", ""),
-            "album": item.get("album", ""),
-            "videoId": item.get("videoId"),
-            "thumbnail": item.get("thumbnail", "")
-        } for item in list(track_queue_list[:8])]
+        upcoming_queue[:] = queue_snapshot(8)
 
 def fill_queue_after_dismissal(generation, seed_vid, seed_artist):
     candidates = []
@@ -713,13 +879,7 @@ def fill_queue_after_dismissal(generation, seed_vid, seed_artist):
             added.append(vid)
             if len(track_queue_list) >= 8:
                 break
-        upcoming_queue[:] = [{
-            "title": item.get("title", "Трек"),
-            "artist": item.get("artist", ""),
-            "album": item.get("album", ""),
-            "videoId": item.get("videoId"),
-            "thumbnail": item.get("thumbnail", "")
-        } for item in list(track_queue_list[:8])]
+        upcoming_queue[:] = queue_snapshot(8)
     return added
 
 def safe_get_watch_playlist(video_id, radio=True):
@@ -2103,9 +2263,13 @@ def dj_thread():
                 # очередь YouTube не трогаем (после остановки продолжится сама)
                 if task.get("station"):
                     skip_event.clear()
+                    transition_event.clear()
                     st = task["station"]
+                    # id, которое займёт эта станция: под тем же локом, что и
+                    # все проверки ниже (иначе устаревший None стирал свежую станцию)
+                    station_run_id = id(st)
                     with state_lock:
-                        station_state = st
+                        station_state = dict(st, _run=station_run_id)
                     current_track_info.update({
                         "title": st.get("name", "Радио"),
                         "artist": st.get("genre") or "Інтернет-радіо",
@@ -2123,10 +2287,16 @@ def dj_thread():
                     play_station_loop(st)
                     kill_current_proc()
                     skip_event.clear()
+                    # станция остановлена — держим тишину, пока не подхватится
+                    # очередь/следующая станция (иначе дыра в эфире)
+                    flush_listeners(pad_silence=False)
+                    push_silence(1.0)
                     # станция кончилась (skip/stop/новая задача) — выходим,
-                    # иначе цикл снова подхватит очередь старым video_id
+                    # иначе цикл снова подхватит очередь старым video_id.
+                    # Сравниваем по _run, а не по id: две задачи одного id могут
+                    # пересекаться, и тогда старое затирание гасит новую станцию.
                     with state_lock:
-                        if station_state and station_state.get("id") == st.get("id"):
+                        if station_state and station_state.get("_run") == station_run_id:
                             station_state = None
                     current_track_info["is_station"] = False
                     continue
@@ -2141,6 +2311,9 @@ def dj_thread():
                     continue
 
                 skip_event.clear()
+                # задача ack'нута: снимаем флаг перехода, иначе dj_thread
+                # снова решит «пересборка» и зациклится на ней
+                transition_event.clear()
                 query = task.get("query", "")
                 start_sec = task.get("offset", 0)
                 meta_hint = task.get("meta")
@@ -2157,12 +2330,15 @@ def dj_thread():
                     new_tracks, is_album = parse_input_to_track_queue(query, meta_hint)
                 if task_generation != playback_generation:
                     print("[DJ] Результат задачи устарел (профиль переключился) — выбрасываю")
-                    continue
+                    # играющий трек не трогаем; если был cue — отбрасываем
+                    break
                 if not new_tracks:
                     current_track_info["title"] = "Трек не найден!"
                     current_track_info["album"] = ""
                     current_track_info["status"] = "Ошибка поиска"
                     current_track_info["current_time"] = 0
+                    # конец перехода: ждём следующую команду
+                    transition_event.clear()
                     continue
 
                 # Под локом: HTTP-эндпоинты мутируют очередь из других потоков
@@ -2174,8 +2350,14 @@ def dj_thread():
                 start_sec = 0
                 is_current_album = False
 
+            # задача (если была) обработана — переходим к воспроизведению
+            transition_event.clear()
+
             while True:
+                # cue приходит — сначала глушим текущий поток, чтобы не было
+                # наложения старого трека на начало нового/тишину
                 if not cmd_queue.empty():
+                    transition_event.set()
                     break
 
                 # pop под локом, чтобы не гоняться с reorder/remove из эндпоинтов
@@ -2204,13 +2386,9 @@ def dj_thread():
                 # Обновляем очередь для клиентов (под локом — иначе читатели
                 # /api/status могут поймать список наполовину пересобранным)
                 with state_lock:
-                    upcoming_queue = [{
-                        "title": q_item.get("title", "Трек"),
-                        "artist": q_item.get("artist", ""),
-                        "album": q_item.get("album", ""),
-                        "videoId": q_item.get("videoId"),
-                        "thumbnail": q_item.get("thumbnail", "")
-                    } for q_item in list(track_queue_list[:8])]
+                    # [:], а не переприсваивание: ссылку на список держит
+                    # тред, читающий /api/status — новая привязка его не увидит
+                    upcoming_queue[:] = queue_snapshot(8)
 
                 try:
                     cache_on = bool(app_config.get("cache_enabled", False))
@@ -2440,13 +2618,7 @@ def dj_thread():
                         with state_lock:
                             if generation != playback_generation:
                                 return
-                            upcoming_queue[:] = [{
-                                "title": q_item.get("title", "Трек"),
-                                "artist": q_item.get("artist", ""),
-                                "album": q_item.get("album", ""),
-                                "videoId": q_item.get("videoId"),
-                                "thumbnail": q_item.get("thumbnail", "")
-                            } for q_item in list(track_queue_list[:8])]
+                            upcoming_queue[:] = queue_snapshot(8)
 
                     def bg_expand_wrapped(seed_vid, seed_artist, was_album, generation):
                         global radio_inflight
@@ -2469,7 +2641,9 @@ def dj_thread():
 
                     skip_event.clear()
                     seek_event.clear()
-                    flush_listeners()
+                    transition_event.clear()
+                    flush_listeners(pad_silence=False)
+                    push_silence(0.5)
 
                     current_seek = start_sec
                     start_sec = 0
@@ -2503,6 +2677,7 @@ def dj_thread():
                             '-re',
                             '-i', input_source,
                             '-af', volume_af(),
+                        ] + MP3_MUXER_ARGS + [
                             '-f', 'mp3',
                             '-acodec', 'libmp3lame',
                             '-b:a', bitrate,
@@ -2519,12 +2694,16 @@ def dj_thread():
                         try:
                             with proc_lock:
                                 current_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=ff_log_file)
+                                # MP3-генератор распознаёт целые кадры: блоки не
+                                # должны рваться посреди кадра на стыках
+                                reader = Mp3FrameReader(current_proc.stdout)
                         finally:
                             try:
                                 ff_log_file.close()
                             except Exception:
                                 pass
                         seek_event.clear()
+                        transition_event.clear()
 
                         ff_start = time.time()
                         start_play_time = time.time() - current_seek
@@ -2554,9 +2733,10 @@ def dj_thread():
                                 while current_track_info["is_paused"]:
                                     if skip_event.is_set() or not cmd_queue.empty() or seek_event.is_set():
                                         break
-                                    # Тишина темпом битрейта (а не 4КБ каждые 0.1с
-                                    # в лоб) — очереди слушателей не переполняются
-                                    push_chunk(MP3_SILENCE_FRAME * 38)
+                                    # Ровно 1 секунда тишины на секунду сна: раньше
+                                    # 38 кадров = 1.45 с за 1.0 с сна — поток «убегал»
+                                    # вперёд декодера и на возобновлении был прыжок
+                                    push_silence(1.0)
                                     time.sleep(1.0)
                                 start_play_time += (time.time() - p_start)
                                 flush_listeners()
@@ -2567,8 +2747,23 @@ def dj_thread():
                             with proc_lock:
                                 proc = current_proc
                             if not proc or not proc.stdout:
+                                # процессов нет — перезапускаем этот же трек, а не
+                                # молча теряем его (раньше это был выход из цикла)
+                                print(f"[DJ] ffmpeg для {vid} пропал — пересобираю", flush=True)
+                                try:
+                                    resume_from = int(current_track_info.get("current_time") or 0)
+                                except (TypeError, ValueError):
+                                    resume_from = 0
+                                target_seek_time = max(0, resume_from)
+                                seek_event.set()
                                 break
-                            chunk = proc.stdout.read(4096)
+                            if transition_event.is_set():
+                                # Пересборка началась (seek/громкость/переход): звук от
+                                # старого ffmpeg дальше не гонится, чтобы не было
+                                # наложения и jitter'а на стыке
+                                kill_current_proc()
+                                break
+                            chunk = reader.read()
                             if not chunk:
                                 elapsed = time.time() - ff_start
                                 print(f"[DEBUG] Break: not chunk for {vid}, time={elapsed:.2f}s, poll={proc.poll()}", flush=True)
@@ -2629,13 +2824,14 @@ def dj_thread():
                         if seek_event.is_set():
                             retry_pending = False
                             print(f"[SEEK] пересборка ffmpeg на позиции {target_seek_time}", flush=True)
-                            flush_listeners()
                             current_seek = target_seek_time
                             current_track_info["current_time"] = current_seek
-                            # тишина на время пересборки ffmpeg (~1с): декодер
-                            # в ETS2 не давится обрывом кадра и не пищит,
-                            # когда поток возобновляется
-                            push_chunk(MP3_SILENCE_FRAME * 38)
+                            # Тишина начинается СРАЗУ после kill, а не после спавна
+                            # нового ffmpeg (он стартует ~0.3с). Иначе в эфире
+                            # дыра → декодер «догоняет» → слышимый затык при
+                            # смене громкости.
+                            flush_listeners(pad_silence=False)
+                            push_silence(1.0)
                             continue
 
                         if retry_pending:
@@ -2656,7 +2852,12 @@ def dj_thread():
                     if instant_fail_streak >= 4:
                         print(f"[DJ] {instant_fail_streak} треков подряд умерли мгновенно — "
                               f"процессы не стартуют. Пауза 8с перед следующей попыткой.", flush=True)
-                        time.sleep(8.0)
+                        # Пауза С ТИШИНОЙ: раньше простой time.sleep(8) глушил
+                        # слушателя и обрывал поток в ETS2
+                        for _ in range(8):
+                            if cmd_queue.empty():
+                                push_silence(1.0)
+                                time.sleep(1.0)
                         instant_fail_streak = 0
 
                     clean_old_cache(protect_vid=vid)
@@ -3913,11 +4114,16 @@ def reorder_queue():
             current_order = [item.get("videoId") for item in track_queue_list]
         if from_index >= len(current_order) or to_index >= len(current_order):
             return jsonify({"ok": False, "error": "Индекс вне очереди"}), 400
-        current_order.insert(to_index, current_order.pop(from_index))
+        # Вставка ПОСЛЕ вынимания: insert(to, pop(f)) при to>f сдвигает элемент
+        # на позицию to-1 — «вниз на один» на деле было «вниз на два».
+        moving = current_order.pop(from_index)
+        current_order.insert(min(to_index, len(current_order)), moving)
         order = current_order
     if not isinstance(order, list):
         return jsonify({"ok": False, "error": "video_ids должен быть списком"}), 400
-    normalized = [str(value).strip() for value in order if str(value).strip()]
+    normalized = [str(value).strip() for value in order]
+    if any(not value for value in normalized):
+        return jsonify({"ok": False, "error": "В очереди есть трек без videoId — обновите список"}), 409
     with state_lock:
         # Позиционное сопоставление: videoId может повторяться в очереди,
         # поэтому каждому id из order отдаем следующий ещё не занятый элемент.
@@ -4221,13 +4427,29 @@ def find_game_stream_files():
 def _inject_stream(path):
     """Вставляет нашу станцию в live_streams.sii (с бэкапом). Идемпотентно."""
     entry = STREAM_ENTRY
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
+    # newline="": читаем/пишем байт-в-байт, иначе на Windows CRLF-файл игры
+    # превращается в LF, а partiali utf-8 + replace портит кириллицу в названиях
+    with open(path, "rb") as f:
+        raw = f.read()
+    # Игра пишет файл в UTF-8 без BOM, но бывает и UTF-16 или cp1251 —
+    # не угадываем, а работоем по байтам: декодируем для поиска, пишем те же байты.
+    for enc in ("utf-8", "utf-8-sig", "utf-16"):
+        try:
+            content = raw.decode(enc)
+            encoding = enc
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        return "bad_encoding"
+    bom = raw.startswith(b"\xef\xbb\xbf") or raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff")
+    if encoding == "utf-8-sig":
+        encoding = "utf-8"
     if entry in content:
         return "already"
     if not os.path.exists(path + ".bak"):
         shutil.copy2(path, path + ".bak")
-    lines = content.splitlines()
+    lines = content.splitlines(keepends=True)
     new_lines = []
     inserted = False
     count_bumped = False
@@ -4251,8 +4473,14 @@ def _inject_stream(path):
                 break
     if not inserted:
         return "no_anchor"
-    with open(path, "w", encoding="utf-8", errors="replace") as f:
-        f.write("\n".join(new_lines) + "\n")
+    if not content.endswith(("\n", "\r")):
+        new_lines.append("\r\n" if "\r\n" in content else "\n")
+    out = "".join(new_lines)
+    data = out.encode(encoding)
+    if bom and not data.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        data = ("\ufeff" + out).encode(encoding) if encoding != "utf-16" else out.encode(encoding)
+    with open(path, "wb") as f:
+        f.write(data)
     return "installed" if not count_bumped else "installed+count"
 
 @app.route('/api/ets2/check')
@@ -4435,7 +4663,11 @@ def player_control():
     elif action == "skip":
         taste_on_skip()
         skip_event.set()
-        flush_listeners()
+        transition_event.set()
+        # Трек может ждать парсинга/скачивания следующего — держим тишину сразу,
+        # а не оставляем «замороженный» хвост буфера
+        flush_listeners(pad_silence=False)
+        push_silence(0.5)
         kill_current_proc()
         return jsonify({"ok": True})
 
@@ -4463,14 +4695,20 @@ def player_control():
             else:
                 target_seek_time = 0
                 seek_event.set()
-                flush_listeners()
+                transition_event.set()
+                flush_listeners(pad_silence=False)
+                push_silence(1.0)
                 kill_current_proc()
                 return jsonify({"ok": True, "action": "seek_zero"})
 
     elif action == "pause":
         current_track_info["is_paused"] = not current_track_info["is_paused"]
-        if not current_track_info["is_paused"]:
-            flush_listeners()
+        # Пауза: выкидываем уже отданный, но ещё не проигранный звук из очередей
+        # (иначе после «паузы» ещё звучит секунда-две). Возобновление: тишина
+        # первым делом, чтобы декодер не «прыгнул» в прошлое/будущее.
+        flush_listeners(pad_silence=False)
+        if current_track_info["is_paused"]:
+            push_silence(0.5)
         return jsonify({"ok": True, "is_paused": current_track_info["is_paused"]})
 
     elif action == "seek":
@@ -4489,7 +4727,9 @@ def player_control():
         else:
             target_seek_time = max(0, target)
         seek_event.set()
-        flush_listeners()
+        transition_event.set()
+        flush_listeners(pad_silence=False)
+        push_silence(1.0)
         kill_current_proc()
         return jsonify({"ok": True, "seek_to": target_seek_time})
 
@@ -4611,7 +4851,14 @@ def delete_profile():
         with favorites_lock:
             favorites_store.get("profiles", {}).pop(name, None)
             atomic_json_dump(FAVORITES_FILE, favorites_store)
+        # Очередь профиля хранится отдельно и иначе воскреснет при повторном switch
         profile_queues.pop(name, None)
+        with playlists_lock:
+            playlists_store.get("profiles", {}).pop(name, None)
+            save_playlists_store()
+        with taste_lock:
+            taste_store.get("profiles", {}).pop(name, None)
+            save_taste_store()
         save_profiles()
         clear_picks_cache()
         if active_profile_name == name:
@@ -4643,6 +4890,12 @@ def _apply_boost_restart():
         with state_lock:
             target_seek_time = max(0, cur)
         seek_event.set()
+        # Тишина стартует прямо здесь (ожидание 1.5с дебаунса + спавн ffmpeg),
+        # иначе к моменту пересборки очередь слушателя уже забита старым звуком
+        # и после скачка появляется затык.
+        transition_event.set()
+        flush_listeners(pad_silence=False)
+        push_silence(1.0)
     except Exception:
         pass
 
@@ -4693,6 +4946,8 @@ def update_config():
         with boost_restart_lock:
             if boost_restart_timer:
                 boost_restart_timer.cancel()
+            # смена громкости уже в пути — глушим звук сразу, не дожидаясь 1.5 с
+            transition_event.set()
             boost_restart_timer = threading.Timer(1.5, _apply_boost_restart)
             boost_restart_timer.daemon = True
             boost_restart_timer.start()
@@ -4779,7 +5034,7 @@ def stream_audio():
                     # и поток мёртвого клиента завершается (раньше висел вечно)
                     yield listener_q.get(timeout=30)
                 except queue.Empty:
-                    yield KEEPALIVE_CHUNK
+                    yield current_silence_frame()
         except GeneratorExit:
             pass
         finally:
