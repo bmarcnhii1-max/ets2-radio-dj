@@ -511,6 +511,17 @@ transition_event = threading.Event()
 
 MIN_CACHE_SIZE = 100 * 1024
 STREAM_URL_TTL_SEC = 3600
+# Сколько ffmpeg переподключается к HTTP-потоку, прежде чем сдаться.
+# Без этого ограничения -reconnect_at_eof + -rw_timeout == бесконечный висяк:
+# замерено 119 с вместо 5 с на мёртвом потоке. Дальше dj_thread сам берёт
+# свежий URL и продолжает с текущей позиции.
+STREAM_RECONNECT_DELAY_MAX_SEC = 5
+# Предел для одного чтения сокета (микросекунды). 6 с: дольше — это уже
+# «завис», и лучше быстро взять свежий URL, чем держать тишину.
+STREAM_READ_TIMEOUT_USEC = 6000000
+# Сторож: сколько секунд без аудио считаем зависанием и пересобираем трек.
+# Должен быть чуть больше rw_timeout, чтобы не драться с ffmpeg.
+STREAM_STALL_LIMIT_SEC = 8
 ALLOWED_BITRATES = {"128k", "192k", "256k"}
 CACHE_EXTS = ("m4a", "webm", "mp4", "opus", "ogg")
 # Мусорные расширения: обрывки недокачанных закачек yt-dlp (.part, .ytdl).
@@ -683,9 +694,9 @@ def play_station_loop(station, restarts=0):
 
     cmd = [
         'ffmpeg', '-nostdin',
-        '-reconnect', '1', '-reconnect_streamed', '1',
-        '-reconnect_at_eof', '1', '-reconnect_delay_max', '5',
-        '-rw_timeout', '15000000',
+        # -reconnect* выключены: станция умирает по rw_timeout и показывается
+        # как «Станция недоступна», а не висит минуты без звука
+        '-rw_timeout', str(STREAM_READ_TIMEOUT_USEC),
         '-probesize', '65536', '-analyzeduration', '500000',
         '-i', station["url"],
         '-af', volume_af(),
@@ -2663,12 +2674,13 @@ def dj_thread():
                             '-nostdin',
                         ]
                         if str(input_source).startswith('http'):
+                            # -reconnect* ВЫКЛЮЧЕНЫ намеренно: любой из них держит
+                            # мёртвое соединение 119+ с вместо мгновенного выхода по
+                            # -rw_timeout (замерено). Переподключением занимается
+                            # dj_thread: он знает позицию трека и берёт свежий URL,
+                            # поэтому эфир не замирает на минуты.
                             cmd.extend([
-                                '-reconnect', '1',
-                                '-reconnect_streamed', '1',
-                                '-reconnect_at_eof', '1',
-                                '-reconnect_delay_max', '3',
-                                '-rw_timeout', '15000000',
+                                '-rw_timeout', str(STREAM_READ_TIMEOUT_USEC),
                             ])
                         cmd.extend([
                             '-probesize', '65536',
@@ -2697,6 +2709,7 @@ def dj_thread():
                                 # MP3-генератор распознаёт целые кадры: блоки не
                                 # должны рваться посреди кадра на стыках
                                 reader = Mp3FrameReader(current_proc.stdout)
+                                spawned_proc = current_proc
                         finally:
                             try:
                                 ff_log_file.close()
@@ -2707,6 +2720,28 @@ def dj_thread():
 
                         ff_start = time.time()
                         start_play_time = time.time() - current_seek
+                        # Сторож зависания: ffmpeg с -reconnect может висеть на
+                        # мёртвом сокете, иногда сотни секунд. Поток-наблюдатель
+                        # убивает процесс, если аудио не приходит >STREAM_STALL_LIMIT_SEC,
+                        # и внешний цикл пересоберёт трек со свежим URL.
+                        stall = {"last": time.time(), "pid": spawned_proc.pid if spawned_proc else None}
+
+                        def _stall_watchdog(stall=stall):
+                            while True:
+                                time.sleep(1.0)
+                                pid = stall.get("pid")
+                                if pid is None:
+                                    return
+                                if current_proc is None or current_proc.pid != pid:
+                                    return
+                                if transition_event.is_set() or skip_event.is_set() or seek_event.is_set():
+                                    return
+                                if time.time() - stall["last"] > STREAM_STALL_LIMIT_SEC:
+                                    print(f"[DJ] поток не отдаёт аудио {STREAM_STALL_LIMIT_SEC}с — убиваю ffmpeg", flush=True)
+                                    kill_current_proc()
+                                    return
+
+                        threading.Thread(target=_stall_watchdog, daemon=True).start()
 
                         while True:
                             if skip_event.is_set():
@@ -2766,7 +2801,10 @@ def dj_thread():
                             chunk = reader.read()
                             if not chunk:
                                 elapsed = time.time() - ff_start
-                                print(f"[DEBUG] Break: not chunk for {vid}, time={elapsed:.2f}s, poll={proc.poll()}", flush=True)
+                                # poll=None + сотни секунд = ffmpeg завис на чтении
+                                # сокета. Такой поток надо не ждать, а пересобрать.
+                                stalled = str(input_source).startswith('http') and proc.poll() is None and elapsed >= STREAM_STALL_LIMIT_SEC
+                                print(f"[DEBUG] Break: not chunk for {vid}, time={elapsed:.2f}s, poll={proc.poll()}, stalled={stalled}", flush=True)
                                 if elapsed < 3:
                                     try:
                                         with open(ff_log_path, 'r', encoding='utf-8', errors='replace') as lf:
@@ -2816,6 +2854,7 @@ def dj_thread():
                                 break
 
                             current_track_info["current_time"] = int(time.time() - start_play_time)
+                            stall["last"] = time.time()
 
                             push_chunk(chunk)
 

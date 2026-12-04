@@ -1,0 +1,29 @@
+fix(stream): stop 2-minute freezes on stale URLs; launcher gets a logs window
+
+Root cause of "radio hangs with no sound", found in the user's server.log
+(Break: not chunk ... poll=None after 133-170 s):
+
+- ffmpeg was started with -reconnect/-reconnect_streamed/-reconnect_at_eof.
+  Measured on a stalled HTTP source: with reconnect flags a dead stream
+  returns after 119 s, without them after 5 s. -rw_timeout 15 s was never
+  honoured because reconnect restarted the read forever.
+  -> reconnect flags removed for both tracks and stations; a dead URL now
+  fails in seconds and dj_thread takes a fresh one from the current position
+  (that retry path already existed).
+- -rw_timeout lowered 15 s -> 6 s.
+- stall watchdog thread per ffmpeg build: if no audio for 8 s the process is
+  killed, so the outer loop rebuilds instead of waiting minutes.
+- the debug line now prints stalled=True so the log is readable.
+
+Launcher:
+- "Логи" button: log viewer window with refresh, copy, colouring of
+  ERROR/WARN/[OK] and auto-scroll to the end.
+- "Закрыть" button next to it (hides to tray).
+- "Папка установки" passed the path unquoted to explorer.exe, which parses
+  it as a list and opens an empty parent folder (the reported empty
+  "C:\Users\<user>\AppData\Local" window). Now quoted via proc::open_folder,
+  with a fallback to the parent when the folder is missing.
+
+Verified: new flags return in 15 s instead of 119 s on a stalled source;
+installed server streams real audio (90 KB / 5 s at 128 kbps); launcher
+renders the new buttons; folder opens correctly.

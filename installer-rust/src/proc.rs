@@ -203,3 +203,48 @@ pub fn extract_bundle(bundle: &[u8], app_dir: &Path) -> Result<usize, String> {
     }
     Ok(n)
 }
+
+/// Путь к логу сервера: pythonw глотает stderr, поэтому все print() идут сюда.
+pub fn log_path(app_dir: &Path) -> std::path::PathBuf {
+    app_dir.join("server.log")
+}
+
+/// Последние n строк лога (без чтения всего файла в память).
+pub fn tail_log(app_dir: &Path, n: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = log_path(app_dir);
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return vec![format!("Лог пока пуст: {}", path.display())];
+    };
+    // путь читается каждый раз — при перезапуске сервера файл пересоздаётся
+
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(256 * 1024);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_ok() && f.read_to_end(&mut buf).is_ok() {
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if lines.len() > n {
+            lines = lines[lines.len() - n..].to_vec();
+        }
+        lines
+    } else {
+        Vec::new()
+    }
+}
+
+/// Открыть папку в Проводнике. Аргумент обязательно в кавычках: без них
+/// explorer.exe разбирает путь как список и показывает пустой родительский каталог
+/// (симптом: окно «C:\Users\<user>\AppData\Local» без файлов).
+pub fn open_folder(dir: &Path) {
+    let path = dir.to_string_lossy().to_string();
+    // explorer /select, — путь должен существовать; иначе откроем родителя
+    let target = if dir.exists() { path.clone() } else {
+        dir.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or(path.clone())
+    };
+    let quoted = format!("\"{target}\"");
+    let _ = hidden("explorer.exe", &[quoted.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
