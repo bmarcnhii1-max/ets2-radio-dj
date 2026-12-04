@@ -33,10 +33,15 @@ YouTube Music ──> сервер (Flask + yt-dlp) ──> ffmpeg ──> /radi
 
 ### Авто — одним файлом
 
-1. Скачай **[install_radio.exe](https://github.com/bmarcnhii1-max/ets2-radio-dj/releases/latest)** со страницы [Releases](https://github.com/bmarcnhii1-max/ets2-radio-dj/releases) и запусти — все файлы уже внутри exe
-2. Жми «Установить»: поставит Python (если нет) → зависимости → зарегистрирует виджет Game Bar →
-   добавит медиа-кнопки в автозапуск → **пропишет радио в `live_streams.sii` игры** → запустит сервер
-3. В игре: **Radio → Custom → YT Automix DJ**
+1. Скачай **[ETS2 Radio DJ.exe](https://github.com/bmarcnhii1-max/ets2-radio-dj/releases/latest)** со страницы [Releases](https://github.com/bmarcnhii1-max/ets2-radio-dj/releases) и запусти — все файлы уже внутри exe
+2. Экран установки: галочки «автозапуск, ярлык, виджет, прописать в игру» → **Установить**
+3. Радио работает **в фоне без окна**: сервер стартует через `pythonw` и поднимается сам при входе в Windows
+4. В игре: **Radio → Custom → YT Automix DJ**
+
+Повторный запуск — компактный лаунчер: статус сервера, «Открыть панель», перезапуск.
+Закрытие окна уводит в трей — радио продолжает играть. Выход из трея гасит сервер.
+
+Лаунчер: `--install` — установка/обновление файлов, `--auto` — установка без нажатия кнопки.
 
 Ручной вариант: `install_radio.bat` (виден каждый шаг).
 
