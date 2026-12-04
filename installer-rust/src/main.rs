@@ -608,10 +608,19 @@ struct LauncherApp {
     // Окно логов: None — закрыто, Some(строки) — открыто
     logs: Option<Vec<String>>,
     logs_scroll_to_end: bool,
+    // --tray: скрыть окно на первом кадре (до этого viewport ещё не существует)
+    hide_on_start: bool,
 }
 
 impl eframe::App for LauncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // --tray: спрятать окно, когда оно уже создано (первый кадр)
+        if self.hide_on_start {
+            self.hide_on_start = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.rt.lock().unwrap().minimized_to_tray = true;
+        }
+
         ctx.request_repaint_after(Duration::from_millis(300));
 
         // Трей попросил показать окно (в т.ч. когда приложение свёрнуто)
@@ -866,16 +875,26 @@ fn main() -> eframe::Result<()> {
     }
     let _tray = tray_handle;
 
+    let start_hidden = std::env::args().any(|a| a == "--tray");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ETS2 Radio DJ")
             .with_inner_size([420.0_f32, 380.0])
             .with_min_inner_size([380.0_f32, 340.0])
-            .with_resizable(false),
+            .with_resizable(false)
+            // при автозапуске окно вообще не создаётся видимым
+            .with_visible(!start_hidden),
         ..Default::default()
     };
     eframe::run_native("ETS2 Radio DJ", options, Box::new(move |cc| {
         apply_style(&cc.egui_ctx);
-        Box::new(LauncherApp { rt: rt.clone(), rx, logs: None, logs_scroll_to_end: false })
+        let start_hidden = std::env::args().any(|a| a == "--tray");
+        Box::new(LauncherApp {
+            rt: rt.clone(),
+            rx,
+            logs: None,
+            logs_scroll_to_end: false,
+            hide_on_start: start_hidden,
+        })
     }))
 }

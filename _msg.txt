@@ -1,31 +1,22 @@
-fix(launcher): explorer opens the right folder, tray commands work hidden, server dies with the launcher
+fix(launcher): open folder via ShellExecuteW — no console window
 
-Three bugs from the report:
+The "Папка установки" button showed a Windows Terminal window at
+C:\Users\<user>\AppData\Local instead of Explorer.
 
-1. "Папка установки" opened an empty C:\Users\<user>\AppData\Local
-   explorer received the path WITH manual quotes, and std::process::Command
-   escapes them again, so explorer saw literal quotes and fell back to the
-   parent directory. Now the path is passed as a plain argument (Rust quotes
-   it itself) with a cmd/start fallback.
+Cause: when explorer.exe returned non-zero, the fallback ran
+"cmd /c start <folder>". Windows Terminal is registered as the default
+console host on this machine (WindowsTerminal.exe -Embedding is started by
+svchost), so starting cmd.exe opened a terminal in that folder. Closing it
+did not help because every click started a new one.
 
-2. Tray "Открыть панель" did nothing
-   tray menu events were only consumed inside the egui update loop, which
-   stops repainting when the window is hidden to tray. Commands now go to a
-   queue drained by a background tray_worker thread; "show window" is
-   forwarded to the UI via Runtime.show_requested.
-   Opening URLs also moved from "cmd /c start" (silently fails when called
-   from the tray) to rundll32 url.dll,FileProtocolHandler, with cmd fallback.
+Now the folder is opened with ShellExecuteW("open", path) — the documented
+way to hand a path to the shell — with a plain "explorer.exe <path>" as the
+only fallback. Both leave no console behind. Verified: the window is titled
+"ETS2RadioDJ - File Explorer" and ShellExecuteW returns 42 (>32 = success).
 
-3. The server outlived the launcher
-   pythonw was spawned detached, so closing or killing the launcher left the
-   server holding port 5000, and the next start could not bind.
-   spawn_server now keeps the Child handle and assigns it to a Job Object
-   with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so Windows kills the server with
-   the launcher even on a hard kill. Quit/Restart use shutdown_server().
+open_url uses the same helper, so "Открыть панель" no longer shells out
+to cmd either.
 
-Also: server stdout/stderr always go to server.log (needed for the log
-window), PYTHONUNBUFFERED=1 so lines appear immediately.
-
-Verified: explorer window title is ETS2RadioDJ, rundll32 opens the panel in
-Chrome, launcher force-killed -> pythonw gone and port 5000 free, restarting
-the launcher brings the server back as its child.
+Also: autostart now points at the launcher with --tray instead of
+pythonw server.py, so the tray icon and the supervisor exist after login;
+the window is created hidden (with_visible(false)).

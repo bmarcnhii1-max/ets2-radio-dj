@@ -238,16 +238,51 @@ pub fn kill_server() {
     }
 }
 
-pub fn open_url(url: &str) {
-    // cmd /c start с CREATE_NO_WINDOW иногда молча не открывает окно (особенно
-    // при вызове из трея, когда нет активного консольного родителя).
-    // Rundll32 идёт через ShellExecute и всегда создаёт новое окно браузера.
-    if run_hidden("rundll32", &["url.dll,FileProtocolHandler", url]).unwrap_or(1) != 0 {
-        let _ = hidden("cmd", &["/c", "start", "", url])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+/// ShellExecuteW из shell32 — штатный способ открыть URL/папку:
+/// без консоли, без cmd.exe, без промежуточных процессов.
+#[cfg(windows)]
+pub fn shell_open(target: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let op = to_wide("open");
+    let file = to_wide(target);
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
     }
+    unsafe {
+        // 1 = SW_SHOWNORMAL; return > 32 считается успехом
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        ) > 32
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shell_open(_target: &str) -> bool {
+    false
+}
+
+pub fn open_url(url: &str) {
+    if shell_open(url) {
+        return;
+    }
+    // запасной путь без консоли
+    let _ = run_hidden("rundll32", &["url.dll,FileProtocolHandler", url]);
 }
 
 const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -257,18 +292,29 @@ const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// "Access is denied" без UAC, а Run-ключ пишется от имени пользователя —
 /// окна нет, пароля нет, запросов прав нет. pythonw не открывает консоль.
 pub fn enable_autostart(app_dir: &Path) -> Result<(), String> {
-    let (prog, args) = pythonw().ok_or("Python не найден")?;
-    let mut cmdline = String::new();
-    cmdline.push('"');
-    cmdline.push_str(&prog);
-    cmdline.push('"');
-    for a in &args {
-        cmdline.push(' ');
-        cmdline.push_str(a);
-    }
-    cmdline.push_str(&format!(" \"{}\"", app_dir.join("server.py").display()));
+    // Запускаем ЛАУНЧЕР, а не server.py: он держит трей, надзирателя и
+    // job-объект, который гасит сервер вместе с собой. Раньше здесь стоял
+    // pythonw server.py — и в автозапуске не было ни лаунчера, ни трея.
+    let exe = app_dir.join("ETS2 Radio DJ.exe");
+    let target = if exe.exists() {
+        exe.to_string_lossy().to_string()
+    } else {
+        // fallback: лаунчер не установлен — запускаем сервер напрямую
+        let (prog, args) = pythonw().ok_or("Python не найден")?;
+        let mut cmdline = format!("\"{prog}\"");
+        for a in &args {
+            cmdline.push(' ');
+            cmdline.push_str(a);
+        }
+        cmdline.push_str(&format!(" \"{}\"", app_dir.join("server.py").display()));
+        return set_run_key(&cmdline);
+    };
+    set_run_key(&format!("\"{target}\" --tray"))
+}
+
+fn set_run_key(cmdline: &str) -> Result<(), String> {
     let code = run_hidden("reg", &[
-        "add", RUN_KEY, "/v", "ETS2RadioDJ", "/t", "REG_SZ", "/d", &cmdline, "/f",
+        "add", RUN_KEY, "/v", "ETS2RadioDJ", "/t", "REG_SZ", "/d", cmdline, "/f",
     ])?;
     if code != 0 {
         return Err(format!("reg add вернул код {code}"));
@@ -378,28 +424,23 @@ pub fn tail_log(app_dir: &Path, n: usize) -> Vec<String> {
 /// explorer.exe разбирает путь как список и показывает пустой родительский каталог
 /// (симптом: окно «C:\Users\<user>\AppData\Local» без файлов).
 pub fn open_folder(dir: &Path) {
-    // ВАЖНО: НЕ оборачивать в кавычки вручную. std::process::Command сам
-    // экранирует аргумент, и explorer получает "\"C:\\...\\ETS2RadioDJ\\"" — с
-    // буквальными кавычками внутри, из-за чего открывает пустой родительский
-    // каталог (ровно то окно AppData\Local, которое было в баг-репорте).
+    // Открываем папку ТОЛЬКО через ShellExecuteW: он отдаёт задачу Проводнику.
+    // Раньше fallback шёл через "cmd /c start <папка>" — а start с папкой
+    // открывает КОНСОЛЬ в этой папке (то самое чёрное окно в отчёте), и
+    // именно он срабатывал, когда explorer.exe возвращал ошибку.
     let target = if dir.exists() {
         dir.to_path_buf()
     } else {
         dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.to_path_buf())
     };
-    let arg = target.to_string_lossy().to_string();
-    let ok = Command::new("explorer.exe")
-        .arg(&arg)
+    if shell_open(&target.to_string_lossy()) {
+        return;
+    }
+    // explorer без кавычек — второй вариант, без консоли
+    let _ = Command::new("explorer.exe")
+        .arg(&target.to_string_lossy().to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok();
-    if !ok {
-        // fallback: ShellExecute через cmd (нужен, если explorer в PATH не виден)
-        let _ = hidden("cmd", &["/c", "start", "", &arg])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+        .spawn();
 }
