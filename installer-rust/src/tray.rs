@@ -1,6 +1,8 @@
 // Иконка в системном трее: статус сервера, открыть/перезапуск/выход.
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -89,24 +91,21 @@ pub fn build(_app_dir: PathBuf, autostart: bool) -> Result<TrayHandle, String> {
         .build()
         .map_err(|e| format!("tray: {e}"))?;
 
-    let tx = APP_TX.get().ok_or("tray: no channel")?.clone();
     let ids = (open.id().clone(), restart.id().clone(), auto.id().clone(), quit.id().clone());
-    let tx2 = tx.clone();
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
         if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. } = e {
-            let _ = tx2.send(TrayCmd::Show);
+            push_command(TrayCmd::Show);
         }
     }));
-    let tx3 = tx.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == ids.0 {
-            let _ = tx3.send(TrayCmd::OpenPanel);
+            push_command(TrayCmd::OpenPanel);
         } else if e.id == ids.1 {
-            let _ = tx3.send(TrayCmd::Restart);
+            push_command(TrayCmd::Restart);
         } else if e.id == ids.2 {
-            let _ = tx3.send(TrayCmd::ToggleAutostart);
+            push_command(TrayCmd::ToggleAutostart);
         } else if e.id == ids.3 {
-            let _ = tx3.send(TrayCmd::Quit);
+            push_command(TrayCmd::Quit);
         }
     }));
 
@@ -115,7 +114,21 @@ pub fn build(_app_dir: PathBuf, autostart: bool) -> Result<TrayHandle, String> {
 
 // Канал создаётся до трея: обработчики используют глобальную ссылку.
 static APP_TX: std::sync::OnceLock<Sender<TrayCmd>> = std::sync::OnceLock::new();
+static CMD_QUEUE: std::sync::OnceLock<Mutex<VecDeque<TrayCmd>>> = std::sync::OnceLock::new();
 
 pub fn init_channel(tx: Sender<TrayCmd>) {
     let _ = APP_TX.set(tx);
+}
+
+/// Команда из меню/клика трея, ожидающая обработки (потокобезопасно).
+pub fn take_command() -> Option<TrayCmd> {
+    let q = CMD_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    q.lock().ok().and_then(|mut q| q.pop_front())
+}
+
+pub fn push_command(cmd: TrayCmd) {
+    let q = CMD_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut q) = q.lock() {
+        q.push_back(cmd);
+    }
 }
