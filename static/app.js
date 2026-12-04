@@ -16,6 +16,8 @@ let lastStatusVideoId = "";
 let currentTrackData = null;
 let libraryMode = 'history';
 let draggedQueueIndex = null;
+let lastQueue = [];
+let currentDurationKnown = true;
 let quickPicksRequestId = 0;
 let statusRequestId = 0;
 let playlistsRequestId = 0;
@@ -509,20 +511,27 @@ async function reorderQueue(videoIds) {
   }
 }
 
-function visibleQueueIds() {
-  return Array.from(document.querySelectorAll('#queueItemsList [data-video-id]')).map(row => row.dataset.videoId).filter(Boolean);
-}
-
-// По индексам: videoId может повторяться в очереди (indexOf двигает первую копию)
+// Раньше порядок собирался из DOM и молча выкидывал строки без videoId —
+// индексы съезжали и переставлялся/удалялся ЧУЖОЙ трек. Теперь источник
+// порядка только последний снапшот /api/status.
 function moveQueueItem(index, delta) {
-  const ids = visibleQueueIds();
+  if (!Array.isArray(lastQueue)) return;
   const nextIndex = index + delta;
-  if (index < 0 || index >= ids.length || nextIndex < 0 || nextIndex >= ids.length) return;
+  if (index < 0 || index >= lastQueue.length || nextIndex < 0 || nextIndex >= lastQueue.length) return;
+  const ids = lastQueue.map(item => item.videoId || '');
+  if (ids.some(id => !id)) {
+    showToast('В очереди есть трек без идентификатора — обновите список');
+    return;
+  }
   [ids[index], ids[nextIndex]] = [ids[nextIndex], ids[index]];
   reorderQueue(ids);
 }
 
 async function removeQueueTrack(videoId, title = '') {
+  if (!videoId) {
+    showToast('У этого элемента нет трека для удаления');
+    return;
+  }
   try {
     const res = await fetch('/api/queue/remove', {
       method: 'POST',
@@ -557,11 +566,16 @@ async function dislikeCurrentTrack() {
 /* ============ УПРАВЛЕНИЕ ============ */
 
 async function togglePause() {
-  await fetch('/api/control', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'pause' })
-  });
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pause' })
+    });
+    if (!res.ok) throw new Error('Сервер не принял паузу');
+  } catch (e) {
+    showToast(e.message || 'Не удалось поставить на паузу');
+  }
   updateStatus();
 }
 
@@ -583,16 +597,32 @@ async function previousTrack() {
 async function skipTrack() {
   showToast("Пропускаю трек...");
   document.getElementById('sourceBadge').textContent = 'ПЕРЕКЛЮЧЕНИЕ...';
-  await fetch('/api/control', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'skip' })
-  });
+  try {
+    const res = await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'skip' })
+    });
+    if (!res.ok) throw new Error('Сервер не принял переключение');
+  } catch (e) {
+    showToast(e.message || 'Не удалось переключить трек');
+  }
   updateStatus();
 }
 
+function clampSeek(t) {
+  const value = Math.max(0, Math.floor(t));
+  return currentDurationKnown ? Math.min(currentDuration, value) : value;
+}
+
 async function seekRelative(delta) {
-  const newTime = Math.max(0, currentSec + delta);
+  if (!currentDurationKnown) {
+    showToast('Длительность этого трека неизвестна — перемотка недоступна');
+    return;
+  }
+  // Без верхней границы "+15" у конца трека уводил seek за длительность:
+  // ffmpeg упирался в EOF, сервер переключал трек, и seek падал на СЛЕДУЮЩИЙ
+  const newTime = clampSeek(currentSec + delta);
   currentSec = newTime;
   document.getElementById('currentTime').textContent = formatTime(currentSec);
   const percent = Math.min(100, (currentSec / currentDuration) * 100);
@@ -607,12 +637,13 @@ async function seekRelative(delta) {
 }
 
 async function seekByClick(e) {
+  if (!currentDurationKnown) return;
   const bar = document.getElementById('timelineBar');
   const rect = bar.getBoundingClientRect();
   if (!rect.width) return;
   const clickX = e.clientX - rect.left;
   const ratio = Math.max(0, Math.min(1, clickX / rect.width));
-  const newTime = Math.floor(ratio * currentDuration);
+  const newTime = clampSeek(ratio * currentDuration);
   currentSec = newTime;
   document.getElementById('currentTime').textContent = formatTime(currentSec);
   document.getElementById('timelineFill').style.width = (ratio * 100) + '%';
@@ -711,10 +742,14 @@ function syncLyricsHighlight() {
 }
 
 function seekTo(t) {
+  if (!currentDurationKnown) {
+    showToast('Длительность этого трека неизвестна — перемотка недоступна');
+    return;
+  }
   fetch('/api/control', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'seek', time: Math.floor(t) })
+    body: JSON.stringify({ action: 'seek', time: clampSeek(t) })
   }).then(() => updateStatus()).catch(() => {});
 }
 
@@ -994,11 +1029,13 @@ async function removeFromOwnPlaylist(playlistId, videoId) {
 async function deleteOwnPlaylist(playlistId, name) {
   if (!confirm(`Удалить плейлист "${name}"?`)) return;
   try {
-    await fetch('/api/playlists/delete', {
+    const res = await fetch('/api/playlists/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ playlist_id: playlistId })
     });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось удалить плейлист');
     showToast('Плейлист удалён');
     loadOwnPlaylists();
   } catch (e) {
@@ -1148,7 +1185,9 @@ async function playStation(id, name) {
 
 async function stopStation() {
   try {
-    await fetch('/api/station/stop', { method: 'POST' });
+    const res = await fetch('/api/station/stop', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось остановить станцию');
     showToast('Станция остановлена, возвращаюсь к очереди');
     setTimeout(() => { updateStatus(); loadStations(); }, 1500);
   } catch (e) {
@@ -1222,13 +1261,18 @@ async function updateStatus() {
     const isPaused = !!data.track.is_paused;
     document.getElementById('playPauseBtn').innerHTML = icon(isPaused ? 'play' : 'pause');
 
+    // duration_known=false: сервер отдаёт фиктивные 180с — не показываем их как
+    // реальную длительность и не даём по ним seek'ать
+    currentDurationKnown = data.track.duration_known !== false && !!data.track.duration;
     currentDuration = data.track.duration || 180;
     currentSec = data.track.current_time || 0;
+    lastQueue = Array.isArray(data.queue) ? data.queue : [];
 
-    document.getElementById('timelineWrap').style.display = data.track.is_station ? 'none' : '';
+    const timelineHidden = data.track.is_station || !currentDurationKnown;
+    document.getElementById('timelineWrap').style.display = timelineHidden ? 'none' : '';
     document.getElementById('currentTime').textContent = formatTime(currentSec);
-    document.getElementById('durationTime').textContent = formatTime(currentDuration);
-    if (!data.track.is_station) {
+    document.getElementById('durationTime').textContent = currentDurationKnown ? formatTime(currentDuration) : '—:—';
+    if (!timelineHidden) {
       const percent = Math.min(100, (currentSec / currentDuration) * 100);
       document.getElementById('timelineFill').style.width = percent + '%';
     }
@@ -1537,31 +1581,43 @@ async function pollOAuthStatus() {
 
 async function switchProfile(name) {
   showToast(`Переключаюсь на: ${name}`);
-  const res = await fetch('/api/profiles/switch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name })
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось переключить профиль');
-  await updateStatus();
-  await loadUserPlaylists(true);
-  loadQuickPicks(true);
-  loadOwnPlaylists();
+  try {
+    const res = await fetch('/api/profiles/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось переключить профиль');
+    await updateStatus();
+    await loadUserPlaylists(true);
+    loadQuickPicks(true);
+    loadOwnPlaylists();
+  } catch (e) {
+    // Раньше исключение улетало в unhandledrejection: селект профиля оставался
+    // на ненастоящем значении, а в UI ничего не менялось
+    showToast(e.message || 'Не удалось переключить профиль');
+    await updateStatus();
+  }
 }
 
 async function deleteProfile(name) {
   if (!confirm(`Удалить профиль "${name}"?`)) return;
-  const res = await fetch('/api/profiles/delete', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name })
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось удалить профиль');
-  await updateStatus();
-  await loadUserPlaylists(true);
-  loadQuickPicks(true);
+  try {
+    const res = await fetch('/api/profiles/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось удалить профиль');
+    await updateStatus();
+    await loadUserPlaylists(true);
+    loadQuickPicks(true);
+  } catch (e) {
+    showToast(e.message || 'Не удалось удалить профиль');
+    await updateStatus();
+  }
 }
 
 /* ============ НАСТРОЙКИ / КЕШ ============ */
@@ -1572,7 +1628,7 @@ async function updateSettings() {
     const eq_preset = document.getElementById('settingEq').value;
     const lastfm_api_key = document.getElementById('settingLastfmKey').value.trim();
     const volume_boost = (parseInt(document.getElementById('settingBoostSlider').value, 10) || 100) / 100;
-    const cache_limit = document.getElementById('settingLimit').value;
+    const cache_limit = Number(document.getElementById('settingLimit').value) || 10;
     const discord_rpc = document.getElementById('discordRpcToggle').checked;
     const cache_enabled = document.getElementById('cacheToggle').checked;
 
@@ -1623,8 +1679,11 @@ async function checkEts2Stream() {
       return;
     }
     if (data.installed_any) {
-      const p = data.all.find(f => f.exists && f.has_stream);
-      el.textContent = 'Радио уже прописано в ' + p.game + ' (' + p.path + ')';
+      // data.all может прийти без элементов, совпадающих по exists && has_stream
+      const p = (Array.isArray(data.all) ? data.all : []).find(f => f.exists && f.has_stream);
+      el.textContent = p
+        ? 'Радио уже прописано в ' + p.game + ' (' + p.path + ')'
+        : 'Радио прописано в одном из файлов игры.';
     } else {
       el.textContent = 'Радио в live_streams.sii не прописано.';
     }
@@ -1746,11 +1805,13 @@ async function addBlockedArtist() {
 
 async function removeBlockedArtist(key) {
   try {
-    await fetch('/api/taste/unblock', {
+    const res = await fetch('/api/taste/unblock', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key })
     });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось разблокировать');
     loadBlockedArtists();
   } catch (e) {
     showToast(e.message || 'Ошибка удаления');
