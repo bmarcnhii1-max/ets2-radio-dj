@@ -603,6 +603,9 @@ impl eframe::App for InstallerApp {
 struct LauncherApp {
     rt: Arc<Mutex<Runtime>>,
     rx: Receiver<TrayCmd>,
+    // Окно логов: None — закрыто, Some(строки) — открыто
+    logs: Option<Vec<String>>,
+    logs_scroll_to_end: bool,
 }
 
 impl eframe::App for LauncherApp {
@@ -677,8 +680,20 @@ impl eframe::App for LauncherApp {
                             proc::kill_server();
                         }
                         if ui.add(ghost_button("Папка установки", w, true)).clicked() {
-                            let dir = local_app_dir();
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            proc::open_folder(&local_app_dir());
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 6.0) / 2.0;
+                        if ui.add(ghost_button("Логи", w, true)).clicked() {
+                            self.logs = Some(proc::tail_log(&local_app_dir(), 400));
+                            self.logs_scroll_to_end = true;
+                        }
+                        if ui.add(ghost_button("Закрыть", w, true)).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            self.rt.lock().unwrap().minimized_to_tray = true;
                         }
                     });
 
@@ -698,6 +713,53 @@ impl eframe::App for LauncherApp {
                     ).size(10.5).color(DIM));
                 });
             });
+
+        // ---- Окно логов ----
+        if let Some(lines) = self.logs.clone() {
+            let mut open = true;
+            egui::Window::new("Логи сервера")
+                .open(&mut open)
+                .resizable(true)
+                .default_size([640.0_f32, 420.0])
+                .frame(egui::Frame::window(&ctx.style()).fill(BG).stroke(egui::Stroke::new(1.0, HAIRLINE)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.add(ghost_button("Обновить", 96.0, true)).clicked() {
+                            self.logs = Some(proc::tail_log(&local_app_dir(), 400));
+                            self.logs_scroll_to_end = true;
+                        }
+                        if ui.add(ghost_button("Копировать", 110.0, true)).clicked() {
+                            ui.output_mut(|o| o.copied_text = lines.join("\n"));
+                        }
+                        if ui.add(ghost_button("Строка", 90.0, true)).clicked() {
+                            // подсветим ошибки в тексте ниже — кнопка для поиска
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(self.logs_scroll_to_end)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                let low = line.to_lowercase();
+                                let color = if low.contains("error") || low.contains("traceback") {
+                                    RED
+                                } else if low.contains("warn") {
+                                    YELLOW
+                                } else if low.contains("[ok]") {
+                                    GREEN
+                                } else {
+                                    MUTED
+                                };
+                                ui.label(egui::RichText::new(line).monospace().size(11.0).color(color));
+                            }
+                        });
+                    self.logs_scroll_to_end = false;
+                });
+            if !open {
+                self.logs = None;
+            }
+        }
 
         // Закрытие окна = свернуть в трей, а не выход
         let close = ctx.input(|i| i.viewport().close_requested());
@@ -770,6 +832,6 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native("ETS2 Radio DJ", options, Box::new(move |cc| {
         apply_style(&cc.egui_ctx);
-        Box::new(LauncherApp { rt: rt.clone(), rx })
+        Box::new(LauncherApp { rt: rt.clone(), rx, logs: None, logs_scroll_to_end: false })
     }))
 }
