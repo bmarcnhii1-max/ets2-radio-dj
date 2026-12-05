@@ -1333,6 +1333,7 @@ async function updateStatus() {
       if (rpcToggle && document.activeElement !== rpcToggle) {
         rpcToggle.checked = !!data.config.discord_rpc;
       }
+      setIfIdle('discordClientId', data.config.discord_client_id || '');
       const cacheOn = !!data.config.cache_enabled;
       const cacheToggleEl = document.getElementById('cacheToggle');
       if (cacheToggleEl && document.activeElement !== cacheToggleEl) cacheToggleEl.checked = cacheOn;
@@ -1630,12 +1631,13 @@ async function updateSettings() {
     const volume_boost = (parseInt(document.getElementById('settingBoostSlider').value, 10) || 100) / 100;
     const cache_limit = Number(document.getElementById('settingLimit').value) || 10;
     const discord_rpc = document.getElementById('discordRpcToggle').checked;
+    const discord_client_id = document.getElementById('discordClientId').value.trim();
     const cache_enabled = document.getElementById('cacheToggle').checked;
 
     const res = await fetch('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bitrate, eq_preset, lastfm_api_key, volume_boost, cache_limit, discord_rpc, cache_enabled })
+      body: JSON.stringify({ bitrate, eq_preset, lastfm_api_key, volume_boost, cache_limit, discord_rpc, discord_client_id, cache_enabled })
     });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить настройки');

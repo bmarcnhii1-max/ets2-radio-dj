@@ -7,6 +7,53 @@ use std::sync::Mutex;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+/// Одиночный экземпляр лаунчера: второй процесс видит занятый мьютекс и выходит.
+/// Держи guard весь срок жизни процесса — иначе мьютекс отпустит.
+pub struct SingleInstance(isize);
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *mut std::ffi::c_void, owned: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h: isize) -> i32;
+}
+
+pub fn try_acquire_named_mutex(name: &str) -> Option<SingleInstance> {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        let name: Vec<u16> = std::ffi::OsStr::new(name)
+            .encode_wide().chain(std::iter::once(0)).collect();
+        let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+        if h == 0 || GetLastError() == 183 {
+            if h != 0 { CloseHandle(h); }
+            return None;
+        }
+        Some(SingleInstance(h))
+    }
+    #[cfg(not(windows))]
+    {
+        static TAKEN: Mutex<bool> = Mutex::new(false);
+        let mut g = TAKEN.lock().ok()?;
+        if *g { return None; }
+        *g = true;
+        Some(SingleInstance(1))
+    }
+}
+
+/// Мьютекс одиночного экземпляра лаунчера.
+pub fn try_acquire_single_instance() -> Option<SingleInstance> {
+    try_acquire_named_mutex("Local\\ETS2RadioDJ_SingleInstance")
+}
+
 pub fn local_app_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA")
         .unwrap_or_else(|_| format!("{}/AppData/Local", std::env::var("USERPROFILE").unwrap_or_default()));
@@ -223,17 +270,41 @@ pub fn shutdown_server() {
     kill_server();
 }
 
+/// PID на порту 5000 — только если это наш pythonw server.py.
+/// Иначе молча отказываемся: чужой процесс (другая программа на :5000) гасить нельзя,
+/// иначе лаунчеры дерутся за порт и «перезапускаются сами по себе».
+pub fn port_owner_is_our_server(pid: &str) -> bool {
+    let pid = pid.trim();
+    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let card = output_hidden("powershell", &[
+        "-NoProfile", "-Command",
+        &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}' | Select-Object -ExpandProperty CommandLine)"),
+    ]).unwrap_or_default().to_lowercase();
+    card.contains("server.py")
+}
+
 pub fn kill_server() {
     // Порт 5000 держит наш сервер — гасим по PID, чтобы не попасть в чужой процесс.
     if let Some(pid) = output_hidden("powershell", &[
         "-NoProfile", "-Command",
         "$p = Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess; if ($p) { $p }",
     ]) {
-        let pid = pid.trim();
-        if pid.chars().all(|c| c.is_ascii_digit()) && !pid.is_empty() {
-            let _ = run_hidden("taskkill", &["/PID", pid, "/F"]);
+        let pid = pid.trim().to_string();
+        if port_owner_is_our_server(&pid) {
+            let _ = run_hidden("taskkill", &["/PID", &pid, "/F"]);
         }
     }
+}
+
+/// Атомарный перезапуск: сначала свой ребёнок, потом порт, потом подъём.
+/// Раньше кнопка делала только kill — супервизор поднимал сервер через ~5с,
+/// и это выглядело как «сама перезапускается».
+pub fn restart_server(app_dir: &Path) {
+    shutdown_server();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let _ = spawn_server(app_dir);
 }
 
 /// ShellExecuteW из shell32 — штатный способ открыть URL/папку:
@@ -445,7 +516,7 @@ pub fn open_folder(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{pythonw, pythonw_from_where};
+    use super::{port_owner_is_our_server, pythonw, pythonw_from_where, try_acquire_named_mutex};
 
     #[test]
     fn python_fallback_never_uses_console_mode_py_three() {
@@ -465,5 +536,24 @@ mod tests {
             pythonw_from_where(Some("py -3")),
             Some(("py".to_string(), vec!["-3".to_string()]))
         );
+    }
+
+    #[test]
+    fn second_launcher_instance_detects_running_first() {
+        // Отдельное тестовое имя — результат не зависит от того,
+        // запущен ли сейчас настоящий лаунчер с боевым мьютексом.
+        let name = format!("Local\\ETS2RadioDJ_Test_{}", std::process::id());
+        let _first = try_acquire_named_mutex(&name)
+            .expect("first instance must acquire the mutex");
+        assert!(try_acquire_named_mutex(&name).is_none(),
+            "second instance must detect the running first one");
+    }
+
+    #[test]
+    fn port_owner_check_rejects_garbage_and_foreign_pids() {
+        assert!(!port_owner_is_our_server(""));
+        assert!(!port_owner_is_our_server("abc"));
+        // Несуществующий PID — чужой по определению, гасить нельзя.
+        assert!(!port_owner_is_our_server("999999"));
     }
 }

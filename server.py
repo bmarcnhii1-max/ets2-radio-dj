@@ -77,6 +77,7 @@ app_config = {
     "eq_preset": "off",
     "lastfm_api_key": "",
     "discord_rpc": False,
+    "discord_client_id": "",
     "cache_enabled": False,  # стрим напрямую без записи на диск
 }
 
@@ -3108,6 +3109,50 @@ def overlay_page():
 
 # --- DISCORD RICH PRESENCE ---
 
+# Заведомо нерабочий плейсхолдер, который раньше был зашит в код.
+# Настоящий ID берётся из Discord Developer Portal (application id, 17-20 цифр).
+DISCORD_PLACEHOLDER_CLIENT_IDS = frozenset({"1299153000000000000"})
+
+
+def is_valid_discord_client_id(value):
+    s = str(value or "").strip()
+    if not s.isdigit() or not (17 <= len(s) <= 20):
+        return False
+    return s not in DISCORD_PLACEHOLDER_CLIENT_IDS
+
+
+def build_discord_activity(track, now):
+    """Строит payload для pypresence.update из текущего трека.
+    Возвращает None для станции/пустого трека (нечего показывать)."""
+    title = str((track or {}).get("title") or "").strip()
+    artist = str((track or {}).get("artist") or "").strip()
+    if not title or title in ("Трек не найден!", "Ошибка поиска"):
+        return None
+    if (track or {}).get("is_station"):
+        return None
+    try:
+        dur = int((track or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    try:
+        cur = int((track or {}).get("current_time") or 0)
+    except (TypeError, ValueError):
+        cur = 0
+    try:
+        now = int(now)
+    except (TypeError, ValueError):
+        now = 0
+    if bool((track or {}).get("is_paused")):
+        return {"details": title[:128], "state": (artist[:128] if artist else "Пауза"),
+                "large_text": "ETS2 Radio DJ", "small_text": "paused"}
+    if dur and cur <= dur:
+        return {"details": title[:128], "state": artist[:128] if artist else "",
+                "large_text": "ETS2 Radio DJ",
+                "start": now - cur, "end": now - cur + dur}
+    return {"details": title[:128], "state": artist[:128] if artist else "",
+            "large_text": "ETS2 Radio DJ", "start": now}
+
+
 def discord_rpc_thread():
     """Показывает текущий трек в статусе Discord. pypresence опционален:
     не установлен или Discord не запущен — фича тихо выключается."""
@@ -3134,10 +3179,21 @@ def discord_rpc_thread():
                 last_signature = None
             continue
 
+        client_id = str(app_config.get("discord_client_id") or "").strip()
+        if not is_valid_discord_client_id(client_id):
+            if rpc_connected and rpc:
+                try:
+                    rpc.close()
+                except Exception:
+                    pass
+                rpc_connected = False
+                last_signature = None
+            continue
+
         track = current_track_info
-        title = str(track.get("title") or "").strip()
-        artist = str(track.get("artist") or "").strip()
-        if not title or title in ("Трек не найден!", "Ошибка поиска") or track.get("is_station"):
+        now = time.time()
+        activity = build_discord_activity(track, now)
+        if activity is None:
             # станция: нечего показывать — очистим (один раз, не каждый цикл)
             if rpc_connected and rpc and last_signature is not None:
                 try:
@@ -3147,47 +3203,35 @@ def discord_rpc_thread():
                 last_signature = None
             continue
 
-        paused = bool(track.get("is_paused"))
-        dur = track.get("duration") or 0
+        title = str(track.get("title") or "").strip()
+        artist = str(track.get("artist") or "").strip()
         try:
-            dur = int(dur)
+            dur = int(track.get("duration") or 0)
         except (TypeError, ValueError):
             dur = 0
-        cur = track.get("current_time") or 0
-        try:
-            cur = int(cur)
-        except (TypeError, ValueError):
-            cur = 0
-        signature = (title, artist, paused, dur)
+        signature = (title, artist, bool(track.get("is_paused")), dur)
 
         # Discord RPC не любит обновления чаще ~15с, но смена трека/паузы — сразу
-        now = time.time()
         if signature == last_signature and now - last_update < 15:
             continue
 
         try:
             if not rpc_connected:
-                rpc = Presence(client_id="1299153000000000000")  # локальное приложение, id неважен
+                rpc = Presence(client_id=client_id)
                 rpc.connect()
                 rpc_connected = True
-        except Exception:
+        except Exception as e:
+            print(f"[Discord] не удалось подключиться (id {client_id[:6]}…): {e}")
             rpc_connected = False
+            time.sleep(25)
             continue  # Discord не запущен — попробуем позже
 
         try:
-            if paused:
-                rpc.update(details=title[:128], state=artist[:128] if artist else "Пауза",
-                           large_text="ETS2 Radio DJ", small_text="paused")
-            elif dur and cur <= dur:
-                rpc.update(details=title[:128], state=artist[:128] if artist else "",
-                           large_text="ETS2 Radio DJ",
-                           start=int(now - cur), end=int(now - cur + dur))
-            else:
-                rpc.update(details=title[:128], state=artist[:128] if artist else "",
-                           large_text="ETS2 Radio DJ", start=int(now))
+            rpc.update(**activity)
             last_signature = signature
             last_update = now
-        except Exception:
+        except Exception as e:
+            print(f"[Discord] update failed: {e}")
             try:
                 rpc.close()
             except Exception:
@@ -5100,6 +5144,11 @@ def update_config():
         app_config["cache_enabled"] = bool(data["cache_enabled"])
     if "discord_rpc" in data:
         app_config["discord_rpc"] = bool(data["discord_rpc"])
+    if "discord_client_id" in data:
+        cid = str(data["discord_client_id"] or "").strip()
+        if cid and not is_valid_discord_client_id(cid):
+            return jsonify({"ok": False, "error": "discord_client_id: нужен application id из Discord Developer Portal (17-20 цифр)"}), 400
+        app_config["discord_client_id"] = cid
     save_config()
     clean_old_cache(protect_vid=current_track_info.get("video_id"))
     status_cache.pop("stats", None)  # UI сразу увидит эффект очистки

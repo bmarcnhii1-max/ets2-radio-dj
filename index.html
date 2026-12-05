@@ -385,7 +385,8 @@
       <div class="switch-row">
         <div>
           <b>Discord Rich Presence</b>
-          <div class="muted" style="font-size:12.5px;">Показывать текущий трек в статусе Discord (нужен pip install pypresence)</div>
+          <div class="muted" style="font-size:12.5px;">Показывать текущий трек в статусе Discord (нужен pip install pypresence и application id из <a href="https://discord.com/developers/applications" target="_blank">Discord Developer Portal</a>). Без id Discord показывает только игру ETS2.</div>
+          <input type="text" id="discordClientId" placeholder="application id (17-20 цифр)" style="margin-top:6px; width:100%;" onchange="updateSettings()">
         </div>
         <label class="switch">
           <input type="checkbox" id="discordRpcToggle" onchange="updateSettings()">
