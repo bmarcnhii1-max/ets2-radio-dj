@@ -8,6 +8,7 @@ from server import get_ydl_base_opts, ydl_cookiefile
 def test_no_cookiefile_by_default(tmp_path, monkeypatch):
     monkeypatch.setenv("YTDL_COOKIEFILE", str(tmp_path / "nope.txt"))
     monkeypatch.setattr(server, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(server, "YTDL_APP_COOKIE_FILE", str(tmp_path / "yt_app_cookies.txt"))
     monkeypatch.setattr(server, "ydl_browser_choice", lambda: None)
     assert ydl_cookiefile() is None
 
