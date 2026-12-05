@@ -859,12 +859,14 @@ def fill_queue_after_dismissal(generation, seed_vid, seed_artist):
     except Exception as ex:
         print("[QUEUE] Не удалось подобрать замену:", ex)
 
-    random.shuffle(candidates)
-    # Слабый пересорт по вкусовому профилю: свои артисты — вперёд,
-    # порядок внутри одинаковых весов остаётся перемешанным
+    profile_name = active_profile_name
+    recent_counts = recent_artist_counts(profile_name)
     try:
-        candidates = [c for c in candidates if not artist_blocked(active_profile_name, c.get("artist") or "")]
-        candidates.sort(key=lambda p: -score_candidate_pick(active_profile_name, p)[0])
+        candidates = [c for c in candidates if not artist_blocked(profile_name, c.get("artist") or "")]
+        candidates = select_diverse_candidates(
+            [(candidate, score_candidate_pick(profile_name, candidate, recent_counts)[0]) for candidate in candidates],
+            max(0, 8 - len(track_queue_list)), recent_counts, profile_name,
+        )
     except Exception:
         pass
     added = []
@@ -1370,6 +1372,7 @@ def record_history_item(vid, title, artist, thumb, profile_name=None):
             ]
             new_item = {
                 "videoId": vid,
+                "profile_name": profile,
                 "title": title or "Трек",
                 "artist": artist or "",
                 "thumbnail": thumb or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
@@ -1626,7 +1629,117 @@ def get_artist_affinity(profile_name, artist):
         prof = taste_store.get("profiles", {}).get(profile_name) or {}
         return float((prof.get("artists") or {}).get(key, 0.0))
 
-def score_candidate_pick(profile_name, pick):
+def recent_artist_counts(profile_name, limit=20):
+    """Count recent artists using only history explicitly tied to this profile."""
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 20
+    if limit == 0:
+        return {}
+
+    with history_lock:
+        items = list(history_store.get("profiles", {}).get(profile_name, []))
+        items = [item for item in items if isinstance(item, dict) and item.get("profile_name", profile_name) == profile_name]
+    with state_lock:
+        runtime_items = [dict(item) for item in played_tracks_history if isinstance(item, dict) and item.get("profile_name") == profile_name]
+        if isinstance(current_playing_item, dict) and current_playing_item.get("profile_name") == profile_name:
+            runtime_items.append(dict(current_playing_item))
+
+    counts = collections.Counter()
+    seen_vids = set()
+    seen_items = 0
+    for item in items + runtime_items:
+        if not isinstance(item, dict):
+            continue
+        vid = str(item.get("videoId") or "").strip()
+        if vid and vid in seen_vids:
+            continue
+        artist_key = _norm_artist_key(item.get("artist"))
+        if not artist_key:
+            continue
+        if vid:
+            seen_vids.add(vid)
+        counts[artist_key] += 1
+        seen_items += 1
+        if seen_items >= limit:
+            break
+    return dict(counts)
+
+def _recent_artist_penalty(count):
+    try:
+        count = max(0, min(20, int(count)))
+    except (TypeError, ValueError):
+        return 0.0
+    return min(6.0, count * 2.0)
+
+def select_diverse_candidates(candidates, limit, recent_counts=None, profile_name=None):
+    """Select scored ``(item, score)`` pairs with artist diversity and exploration."""
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        return []
+    if limit == 0:
+        return []
+
+    pending = []
+    seen_ids = set()
+    for index, entry in enumerate(candidates or []):
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            continue
+        item, score = entry
+        if not isinstance(item, dict):
+            continue
+        video_id = str(item.get("videoId") or item.get("video_id") or "").strip()
+        if video_id and video_id in seen_ids:
+            continue
+        if video_id:
+            seen_ids.add(video_id)
+        try:
+            score = float(score)
+        except (TypeError, ValueError):
+            score = 0.0
+        artist_key = _norm_artist_key(item.get("artist"))
+        pending.append((item, score, artist_key, index))
+
+    if profile_name is None:
+        known_artists = set()
+    else:
+        with taste_lock:
+            known_artists = set((taste_store.get("profiles", {}).get(profile_name) or {}).get("artists", {}))
+    selected = []
+    while pending and len(selected) < limit:
+        recent_window = [entry[2] for entry in selected[-4:] if entry[2]]
+        streak = 0
+        if selected and selected[-1][2]:
+            for entry in reversed(selected):
+                if entry[2] != selected[-1][2]:
+                    break
+                streak += 1
+        eligible = [entry for entry in pending if not entry[2] or (streak < 2 and recent_window.count(entry[2]) < 2)]
+        if len(pending) > 1:
+            eligible = [entry for entry in pending if not entry[2] or recent_window.count(entry[2]) < 2]
+        if selected and selected[-1][2] and len(eligible) > 1:
+            alternatives = [entry for entry in eligible if entry[2] != selected[-1][2]]
+            if alternatives and alternatives[0][1] >= eligible[0][1] - 1.0:
+                eligible = alternatives
+        if len(selected) % 5 == 4 and profile_name is not None:
+            best_entry = max(pending, key=lambda entry: (entry[1], -entry[3])) if pending else None
+            if best_entry is not None:
+                selected_artist_keys = {entry[2] for entry in selected if entry[2]}
+                new_artists = [entry for entry in pending if entry[2] and entry[2] not in known_artists and entry[2] not in selected_artist_keys and entry[1] >= best_entry[1] - 1.0]
+                if new_artists:
+                    eligible = new_artists
+                    eligible.sort(key=lambda entry: (-entry[1], entry[3]))
+        if not eligible:
+            eligible = pending
+        eligible.sort(key=lambda entry: (-entry[1], entry[3]))
+        chosen = eligible[0]
+        pending.remove(chosen)
+        selected.append(chosen)
+    return [entry[0] for entry in selected]
+
+def score_candidate_pick(profile_name, pick, recent_counts=None):
     """Оценка кандидата вкусовым профилем: (score, reason).
     reason — подпись «почему рекомендую» для карточки в UI."""
     artist = str(pick.get("artist") or "").strip()
@@ -1660,10 +1773,18 @@ def score_candidate_pick(profile_name, pick):
     if not reason:
         if tag_bonus >= 1.0:
             reason = f"Знакомый звук: {best_tag}"
+            score += tag_bonus
         else:
             # Артист неизвестен — небольшой бонус на исследование нового
             reason = "Новое для тебя"
             score += 0.8
+    if recent_counts is None:
+        recent_counts = recent_artist_counts(profile_name)
+    recent_count = recent_counts.get(key, 0) if isinstance(recent_counts, dict) else 0
+    penalty = _recent_artist_penalty(recent_count)
+    if penalty:
+        score -= penalty
+        reason = "Недавно звучал этот артист"
     return score, reason
 
 def get_taste_summary(profile_name, loved_n=4, skipped_n=3):
@@ -2513,6 +2634,9 @@ def dj_thread():
                             with state_lock:
                                 known = recent_played | {t.get("videoId") for t in track_queue_list}
                             known.discard(None)
+                            profile_name = active_profile_name
+                            recent_counts = recent_artist_counts(profile_name)
+                            scored_candidates = []
 
                             def _push_r(rvid, rtitle, rartist, rthumb, tag, dur=None):
                                 if generation != playback_generation:
@@ -2535,10 +2659,6 @@ def dj_thread():
                                         return False
                                     if any(t.get("videoId") == rvid for t in track_queue_list):
                                         return False
-                                    # Не даём 3 трека одного артиста подряд в хвосте очереди
-                                    last_two = [_norm_artist_key(t.get("artist") or "") for t in track_queue_list[-2:]]
-                                    if akey and len(last_two) == 2 and all(a == akey for a in last_two):
-                                        return False
                                     track_queue_list.append({
                                         "videoId": rvid, "title": rtitle,
                                         "artist": rartist, "album": tag,
@@ -2555,11 +2675,11 @@ def dj_thread():
                                             and not is_non_music_video(p.get("title") or "", p.get("artist") or "") \
                                             and not artist_blocked(active_profile_name, p.get("artist") or ""):
                                         # Вкусовой профиль решает, кто попадёт в очередь первым
-                                        s, _ = score_candidate_pick(active_profile_name, p)
-                                        scored.append((s + random.uniform(0.0, 0.5), p))
-                                scored.sort(key=lambda x: -x[0])
+                                        s, _ = score_candidate_pick(profile_name, p, recent_counts)
+                                        scored.append((p, s))
+                                ordered = select_diverse_candidates(scored, max(0, 12 - len(track_queue_list)), recent_counts, profile_name)
                                 n = 0
-                                for _, p in scored:
+                                for p in ordered:
                                     if _push_r(p.get("videoId"), p.get("title", ""),
                                                p.get("artist", ""),
                                                p.get("thumbnail", ""),
@@ -2617,8 +2737,11 @@ def dj_thread():
                                     user_pool = PK_TRACK_PICKS if is_pk_profile_name() else ANANASOV_REAL_PICKS
 
                                 seeds = [s for s in user_pool if s.get("videoId") and s["videoId"] not in known]
-                                random.shuffle(seeds)
-                                for seed in seeds[:5]:
+                                seeds = select_diverse_candidates(
+                                    [(seed, score_candidate_pick(profile_name, seed, recent_counts)[0]) for seed in seeds],
+                                    5, recent_counts, profile_name,
+                                )
+                                for seed in seeds:
                                     _push_r(seed["videoId"], seed.get("title", "Трек"), seed.get("artist", ""),
                                             seed.get("thumbnail", ""), "Рекомендации (Вайб)")
                         except Exception as ex:
@@ -3548,6 +3671,8 @@ def build_home_picks(base_picks, seed_vids, exclude_recent=True):
     (не більше 2 треків підряд одного виконавця) і фільтр щойно прослуханого."""
     picks = []
     seen = set()
+    profile_name = active_profile_name
+    recent_counts = recent_artist_counts(profile_name)
 
     recent_vids = set(get_recently_played_vids(20)) if exclude_recent else set()
     artist_run = {}  # artist -> скільки підряд у кінці списку
@@ -3577,7 +3702,7 @@ def build_home_picks(base_picks, seed_vids, exclude_recent=True):
             meta_cache[p["videoId"]] = p
         entry = dict(p)
         if p.get("videoId"):
-            _, reason = score_candidate_pick(active_profile_name, p)
+            _, reason = score_candidate_pick(profile_name, p, recent_counts)
             entry["reason"] = reason
         picks.append(entry)
         artist = (p.get("artist") or "").strip().lower()
@@ -3618,9 +3743,11 @@ def build_home_picks(base_picks, seed_vids, exclude_recent=True):
             cid = cand.get("videoId")
             if not cid or cid in seen or cid in recent_vids:
                 continue
-            s, reason = score_candidate_pick(active_profile_name, cand)
-            scored.append((s + random.uniform(0.0, 0.6), reason, cand))
-    scored.sort(key=lambda x: -x[0])
+            s, reason = score_candidate_pick(profile_name, cand, recent_counts)
+            scored.append((s, reason, cand))
+    selected = select_diverse_candidates([(cand, score) for score, _, cand in scored], 27 - len(picks), recent_counts, profile_name)
+    scored_by_id = {cand.get("videoId"): (score, reason, cand) for score, reason, cand in scored}
+    scored = [scored_by_id[cand.get("videoId")] for cand in selected if cand.get("videoId") in scored_by_id]
 
     def _emit(cand, reason):
         cid = cand.get("videoId")
