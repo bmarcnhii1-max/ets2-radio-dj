@@ -1,4 +1,4 @@
-﻿# ETS2 Radio DJ — установщик v2 (WinForms, стиль сайта: тёмный + зелёный градиент)
+# ETS2 Radio DJ — установщик v2 (WinForms, стиль сайта: тёмный + зелёный градиент)
 # Все внешние процессы запускаются скрыто. Компиляция: PS2EXE -noConsole.
 # Режимы: обычный запуск = GUI; "--silent" = консольный (для автоматизации).
 param([string]$Mode = "")
@@ -122,17 +122,30 @@ function Invoke-StepEts2 {
     return ($done -join "; ")
 }
 
-function Invoke-StepStart($appDir) {
-    $busy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
-    if (-not $busy) {
-        $bat = Join-Path $appDir "start_radio.bat"
-        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$bat`"" -WindowStyle Hidden
-        Start-Sleep -Seconds 5
+function Start-RadioServer($appDir) {
+    $serverPath = Join-Path $appDir "server.py"
+    if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) {
+        return @{ Started = $false; Message = "server.py не найден: $serverPath" }
     }
-    if (Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue) {
-        return "сервер работает"
+
+    $portBusy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
+    if ($portBusy) { return @{ Started = $true; Message = "сервер уже работает" } }
+
+    $pythonw = $null
+    foreach ($candidate in @("pythonw.exe", "pythonw")) {
+        $command = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($command) { $pythonw = $command.Source; break }
     }
-    return "сервер не поднялся — запусти start_radio.bat вручную"
+    if (-not $pythonw) {
+        return @{ Started = $false; Message = "pythonw.exe не найден. Сервер не запущен, чтобы не открывать видимое окно." }
+    }
+
+    $logPath = Join-Path $appDir "server.log"
+    Start-Process -FilePath $pythonw -ArgumentList ('"' + $serverPath + '"') -WorkingDirectory $appDir -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError ($logPath + '.err')
+    Start-Sleep -Seconds 5
+    $ready = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
+    if ($ready) { return @{ Started = $true; Message = "сервер работает" } }
+    return @{ Started = $false; Message = "сервер не поднялся. Проверь server.log и доступность pythonw.exe." }
 }
 
 # ---------- SILENT-режим ----------
@@ -147,7 +160,9 @@ if ($Mode -eq "--silent") {
     Write-Host (Invoke-StepWidget $appDir)
     Write-Host (Invoke-StepSmtc $appDir)
     Write-Host (Invoke-StepEts2)
-    Write-Host (Invoke-StepStart $appDir)
+    $serverResult = Start-RadioServer $appDir
+    Write-Host $serverResult.Message
+    if (-not $serverResult.Started) { exit 1 }
     exit 0
 }
 
@@ -392,11 +407,34 @@ $installBtn.Add_Click({
             $sync.Steps[$idx] = @{state = $state; detail = $detail}
             if ($state -eq "done" -or $state -eq "warn") { $sync.Progress = [Math]::Max($sync.Progress, ($idx + 1) / 7.0) }
         }
+
+        function Start-RadioServer($appDir) {
+            $serverPath = Join-Path $appDir "server.py"
+            if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) {
+                return @{ Started = $false; Message = "server.py не найден: $serverPath" }
+            }
+            $portBusy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
+            if ($portBusy) { return @{ Started = $true; Message = "сервер уже работает" } }
+            $pythonw = $null
+            foreach ($candidate in @("pythonw.exe", "pythonw")) {
+                $command = Get-Command $candidate -ErrorAction SilentlyContinue
+                if ($command) { $pythonw = $command.Source; break }
+            }
+            if (-not $pythonw) {
+                return @{ Started = $false; Message = "pythonw.exe не найден. Сервер не запущен, чтобы не открывать видимое окно." }
+            }
+            $logPath = Join-Path $appDir "server.log"
+            Start-Process -FilePath $pythonw -ArgumentList ('"' + $serverPath + '"') -WorkingDirectory $appDir -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError ($logPath + '.err')
+            Start-Sleep -Seconds 5
+            $ready = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
+            if ($ready) { return @{ Started = $true; Message = "сервер работает" } }
+            return @{ Started = $false; Message = "сервер не поднялся. Проверь server.log и доступность pythonw.exe." }
+        }
+
         function Run-Hidden($exe, $argString) {
             $p = Start-Process -FilePath $exe -ArgumentList $argString -WindowStyle Hidden -Wait -PassThru
             return $p.ExitCode
         }
-
         try {
             # 1. Файлы проекта
             Mark 0 "active" ""
@@ -505,15 +543,9 @@ $installBtn.Add_Click({
 
             # 7. Сервер
             Mark 6 "active" ""
-            $busy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
-            if (-not $busy) {
-                Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$(Join-Path $appDir 'start_radio.bat')`"" -WindowStyle Hidden
-                Start-Sleep -Seconds 5
-            }
-            if (Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue) {
-                Mark 6 "done" "http://127.0.0.1:5000"
-            } else { Mark 6 "warn" "запусти start_radio.bat вручную" }
-
+            $serverResult = Start-RadioServer $appDir
+            if ($serverResult.Started) { Mark 6 "done" $serverResult.Message }
+            else { Mark 6 "warn" $serverResult.Message }
             $sync.Progress = 1
             $sync.Done = $true
         } catch {

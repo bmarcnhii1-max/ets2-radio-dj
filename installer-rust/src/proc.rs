@@ -35,21 +35,19 @@ pub fn output_hidden(program: &str, args: &[&str]) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// pythonw.exe рядом с текущим python, иначе "py -3".
+/// pythonw.exe рядом с текущим python; без него безопасного запуска нет.
 /// Возвращает (программа, префикс аргументов).
 pub fn pythonw() -> Option<(String, Vec<String>)> {
-    if let Some(py) = output_hidden("where", &["pythonw"]) {
-        if let Some(first) = py.lines().next() {
-            let p = first.trim().to_string();
-            if !p.is_empty() {
-                return Some((p, Vec::new()));
-            }
-        }
+    pythonw_from_where(output_hidden("where", &["pythonw"]).as_deref())
+}
+
+/// Чистое правило выбора интерпретатора: только pythonw, без консольного py -3.
+fn pythonw_from_where(where_output: Option<&str>) -> Option<(String, Vec<String>)> {
+    let first = where_output?.lines().next()?.trim();
+    if first.is_empty() {
+        return None;
     }
-    if output_hidden("where", &["py"]).is_some() {
-        return Some(("py".into(), vec!["-3".into()]));
-    }
-    None
+    Some((first.to_string(), Vec::new()))
 }
 
 pub fn server_up() -> bool {
@@ -443,4 +441,29 @@ pub fn open_folder(dir: &Path) {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pythonw, pythonw_from_where};
+
+    #[test]
+    fn python_fallback_never_uses_console_mode_py_three() {
+        let fallback = Some(("py".to_string(), vec!["-3".to_string()]));
+        assert_ne!(pythonw(), fallback, "fallback must not invoke console-mode py -3");
+    }
+
+    #[test]
+    fn pythonw_selection_uses_pythonw_path_and_never_py_three() {
+        assert_eq!(
+            pythonw_from_where(Some("C:\\Python312\\pythonw.exe\n")),
+            Some(("C:\\Python312\\pythonw.exe".to_string(), Vec::new()))
+        );
+        assert_eq!(pythonw_from_where(None), None);
+        assert_eq!(pythonw_from_where(Some("")), None);
+        assert_ne!(
+            pythonw_from_where(Some("py -3")),
+            Some(("py".to_string(), vec!["-3".to_string()]))
+        );
+    }
 }

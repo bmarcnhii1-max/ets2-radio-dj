@@ -27,7 +27,7 @@ static BUNDLE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../E
 static BUNDLE: &[u8] = &[];
 
 const STREAM_ENTRY: &str = "http://127.0.0.1:5000/radio.mp3|YT Automix DJ|Custom|RU|128|1";
-const APP_VERSION: &str = "1.3";
+const APP_VERSION: &str = "1.3.0";
 
 // ---- Палитра: та же «Quiet mono», что в веб-панели ----
 const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0F, 0x11);
@@ -345,19 +345,75 @@ fn update_check(rt: Arc<Mutex<Runtime>>) {
     }
 }
 
-fn newer(a: &str, b: &str) -> bool {
-    let p = |v: &str| -> Vec<u64> {
-        v.trim().trim_start_matches('v').split('.')
-            .map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-            .filter_map(|x| x.parse().ok()).collect()
-    };
-    let (x, y) = (p(a), p(b));
-    if x.is_empty() || y.is_empty() { return false; }
-    for i in 0..x.len().max(y.len()) {
-        let (u, v) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
-        if u != v { return u > v; }
+
+#[cfg(test)]
+mod version_tests {
+    use super::{newer, APP_VERSION};
+
+    #[test]
+    fn release_v130_is_newer_than_internal_version() {
+        assert!(newer("v1.3.1", APP_VERSION));
+        assert!(!newer("v1.3.0", APP_VERSION));
+        assert_eq!(APP_VERSION, "1.3.0");
+        assert!(newer("v1.3.0", "1.2"));
+
+
+
+
+
+
+
+
+
+
+
+
+
     }
-    false
+
+    #[test]
+    fn previous_release_v111_is_older_than_internal_version() {
+        assert!(!newer("v1.1.1", APP_VERSION));
+    }
+
+    #[test]
+    fn version_comparison_rejects_malformed_and_prerelease_versions() {
+        assert!(!newer("garbage", "1.2.0"));
+        assert!(!newer("v1.x.2", "1.2.0"));
+        assert!(!newer("v1.2.0-rc.1", "1.2.0"));
+    }
+}
+
+fn newer(a: &str, b: &str) -> bool {
+    fn parse(v: &str) -> Option<(Vec<u64>, bool)> {
+        let v = v.trim();
+        let v = v.strip_prefix('v').unwrap_or(v);
+        let (core, prerelease) = match v.split_once('-') {
+            Some((core, _)) => (core, true),
+            None => (v, false),
+        };
+        let parts = core
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        if parts.is_empty() {
+            return None;
+        }
+        Some((parts, prerelease))
+    }
+
+    let (Some((mut x, x_prerelease)), Some((mut y, y_prerelease))) = (parse(a), parse(b)) else {
+        return false;
+    };
+    let width = x.len().max(y.len());
+    x.resize(width, 0);
+    y.resize(width, 0);
+    match x.cmp(&y) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => y_prerelease && !x_prerelease,
+    }
 }
 
 // ===================== ОБЩИЕ ЭЛЕМЕНТЫ =====================

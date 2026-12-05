@@ -1,4 +1,4 @@
-﻿# ETS2 Radio DJ — установщик «одним запуском»
+# ETS2 Radio DJ — установщик «одним запуском»
 # Ставит зависимости Python, регистрирует виджет Game Bar из готового пакета,
 # добавляет SMTC-мост в автозапуск и прописывает радио в ETS2/ATS.
 # Запуск: правый клик -> Выполнить с PowerShell, или install_radio.bat
@@ -137,19 +137,39 @@ if (-not $done) {
     Warn "Файлы игры не найдены в Documents (ETS2/ATS). Запусти игру один раз — она создаст папку — и нажми «Прописать» в Web UI (Настройки)."
 }
 
-# ---------- 6. Запуск ----------
-Step 6 "Запуск радио-сервера..."
-$portBusy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
-if (-not $portBusy) {
-    Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "`"$root\start_radio.bat`"" -WindowStyle Minimized
+function Start-RadioServer($appDir) {
+    $serverPath = Join-Path $appDir "server.py"
+    if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) {
+        Warn "server.py не найден: $serverPath"
+        return $false
+    }
+
+    $portBusy = Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue
+    if ($portBusy) { return $true }
+
+    $pythonw = $null
+    foreach ($candidate in @("pythonw.exe", "pythonw")) {
+        $command = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($command) { $pythonw = $command.Source; break }
+    }
+    if (-not $pythonw) {
+        Warn "pythonw.exe не найден. Сервер не запущен, чтобы не открывать видимое окно."
+        return $false
+    }
+
+    $logPath = Join-Path $appDir "server.log"
+    Start-Process -FilePath $pythonw -ArgumentList ('"' + $serverPath + '"') -WorkingDirectory $appDir -WindowStyle Hidden -RedirectStandardOutput $logPath -RedirectStandardError ($logPath + '.err')
     Start-Sleep -Seconds 4
-}
-if (Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue) {
-    Ok "Сервер работает: http://127.0.0.1:5000"
-} else {
-    Warn "Сервер не поднялся — запусти start_radio.bat вручную и посмотри ошибки."
+    return [bool](Test-NetConnection -ComputerName 127.0.0.1 -Port 5000 -InformationLevel Quiet -WarningAction SilentlyContinue)
 }
 
+# ---------- 6. Запуск ----------
+Step 6 "Запуск радио-сервера..."
+if (Start-RadioServer $root) {
+    Ok "Сервер работает: http://127.0.0.1:5000"
+} else {
+    Warn "Сервер не поднялся. Проверь server.log и доступность pythonw.exe."
+}
 Write-Host ""
 Write-Host "================ ГОТОВО ================" -ForegroundColor Magenta
 Write-Host "  Веб-интерфейс : http://127.0.0.1:5000" -ForegroundColor White
