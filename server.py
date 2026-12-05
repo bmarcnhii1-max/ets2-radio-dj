@@ -278,6 +278,67 @@ def sync_app_cookies_to_ytdl():
     return 0
 
 
+def save_ytdlp_cookie_file(raw):
+    """Куки ТОЛЬКО для yt-dlp (без аккаунта): raw Cookie-заголовок или готовый
+    Netscape-экспорт. Пишет YTDL_COOKIE_FILE. Возвращает число кук."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Вставь строку Cookie или содержимое cookies.txt")
+    first = text.lstrip().splitlines()[0] if text.lstrip().splitlines() else ""
+    if first.startswith("#"):
+        data_lines = [l for l in text.splitlines() if l.strip() and not l.startswith("#")]
+        if not any("\t" in l for l in data_lines):
+            raise ValueError("Файл не похож на cookies.txt (нет строк с табами)")
+        content = "\n".join(l.rstrip() for l in text.splitlines() if l.strip()) + "\n"
+        count = sum(1 for l in data_lines if "\t" in l)
+    else:
+        lines = cookie_header_to_netscape(text)
+        if not lines:
+            raise ValueError("Не нашёл ни одной куки (пример: SID=...; HSID=...)")
+        content = ("# Netscape HTTP Cookie File\n# saved from ETS2 Radio DJ settings\n"
+                   + "\n".join(lines) + "\n")
+        count = len(lines)
+    tmp = YTDL_COOKIE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, YTDL_COOKIE_FILE)
+    return count
+
+
+def _count_netscape_cookies(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return sum(1 for l in f if l.strip() and not l.startswith("#") and "\t" in l)
+    except Exception:
+        return 0
+
+
+@app.route('/api/cookies/ytdlp', methods=['GET'])
+def ytdlp_cookies_status():
+    path = ydl_cookiefile()
+    if not path:
+        return jsonify({"ok": True, "exists": False, "count": 0, "source": None, "updated": 0})
+    manual = os.environ.get("YTDL_COOKIEFILE") or YTDL_COOKIE_FILE
+    try:
+        updated = int(os.path.getmtime(path))
+    except Exception:
+        updated = 0
+    return jsonify({"ok": True, "exists": True, "count": _count_netscape_cookies(path),
+                    "source": "manual" if path == manual else "app", "updated": updated})
+
+
+@app.route('/api/cookies/ytdlp', methods=['POST'])
+def ytdlp_cookies_save():
+    data = request.get_json(silent=True) or {}
+    try:
+        count = save_ytdlp_cookie_file(data.get("cookies"))
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"Не удалось сохранить: {e}"}), 500
+    return jsonify({"ok": True, "count": count})
+
+
 _BROWSER_PROBE = {"done": False, "choice": None}
 
 

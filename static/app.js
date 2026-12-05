@@ -67,6 +67,45 @@ function switchTab(id) {
   document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
   const panel = document.getElementById(id);
   if (panel) panel.classList.add('active');
+  if (id === 'tab-settings') loadYtdlpCookiesStatus();
+}
+
+async function loadYtdlpCookiesStatus() {
+  const el = document.getElementById('ytdlpCookieStatus');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/cookies/ytdlp');
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error();
+    if (data.exists) {
+      const when = data.updated ? new Date(data.updated * 1000).toLocaleDateString() : '';
+      el.textContent = `Загружены: ${data.count} шт.`
+        + (data.source === 'app' ? ' (из логина приложения)' : '')
+        + (when ? ', ' + when : '');
+    } else {
+      el.textContent = 'Не загружены — вставь Cookie выше.';
+    }
+  } catch (e) {
+    el.textContent = 'Не удалось проверить статус.';
+  }
+}
+
+async function saveYtdlpCookies() {
+  const input = document.getElementById('ytdlpCookieInput');
+  try {
+    const res = await fetch('/api/cookies/ytdlp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cookies: input ? input.value : '' })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Не удалось сохранить куки');
+    if (input) input.value = '';
+    showToast(`Куки сохранены: ${data.count} шт.`);
+    loadYtdlpCookiesStatus();
+  } catch (e) {
+    showToast(e.message || 'Ошибка сохранения куки');
+  }
 }
 
 function switchAuthSub(type) {

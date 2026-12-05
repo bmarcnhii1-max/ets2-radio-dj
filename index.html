@@ -406,6 +406,16 @@
         <button class="btn primary" style="padding:7px 14px;" onclick="ets2InstallStream()">Прописать</button>
       </div>
     </div>
+
+    <div class="section-divider" style="margin-top:14px;">
+      <div style="font-weight:600; margin-bottom:4px;">Куки для стабильного радио</div>
+      <div class="muted" style="font-size:12.5px; margin-bottom:8px;">Без аккаунта, только для музыки: YouTube перестанет рвать стримы и спрашивать «ты не бот». Вставь строку Cookie (F12 → Network → music.youtube.com → Cookie) или содержимое cookies.txt.</div>
+      <textarea id="ytdlpCookieInput" placeholder="SID=...; HSID=...; SSID=..."></textarea>
+      <div style="display:flex; gap:8px; align-items:center; margin-top:8px;">
+        <button class="btn primary" style="padding:7px 14px;" onclick="saveYtdlpCookies()">Сохранить куки</button>
+        <div class="muted" id="ytdlpCookieStatus" style="font-size:12.5px;">Проверка…</div>
+      </div>
+    </div>
     </div>
 
     <div class="card">
