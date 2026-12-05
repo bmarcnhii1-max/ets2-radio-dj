@@ -18,6 +18,26 @@ import gc
 import shutil
 import subprocess
 import threading
+
+HIDDEN_POPEN_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hidden_kwargs(kwargs):
+    kwargs = dict(kwargs)
+    kwargs["creationflags"] = kwargs.get("creationflags", 0) | HIDDEN_POPEN_FLAGS
+    return kwargs
+
+
+def spawn_hidden(*args, **kwargs):
+    return subprocess.Popen(*args, **_hidden_kwargs(kwargs))
+
+
+def run_hidden_cmd(*args, **kwargs):
+    return subprocess.run(*args, **_hidden_kwargs(kwargs))
+
+
+def check_output_hidden(*args, **kwargs):
+    return subprocess.check_output(*args, **_hidden_kwargs(kwargs))
 import time
 from flask import Flask, Response, jsonify, request, send_from_directory
 from ytmusicapi import YTMusic
@@ -425,7 +445,7 @@ def _human_silence_frames(bitrate_value: int, count: int = 2) -> list:
            "-ar", "44100", "-ac", "2",
            "-id3v2_version", "0", "-write_xing", "0", "pipe:1"]
     try:
-        out = subprocess.run(cmd, capture_output=True, timeout=10)
+        out = run_hidden_cmd(cmd, capture_output=True, timeout=10)
         data = out.stdout
     except Exception:
         data = b""
@@ -712,7 +732,7 @@ def play_station_loop(station, restarts=0):
         ff_log_file = subprocess.DEVNULL
     try:
         with proc_lock:
-            current_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=ff_log_file)
+            current_proc = spawn_hidden(cmd, stdout=subprocess.PIPE, stderr=ff_log_file)
     finally:
         try:
             ff_log_file.close()
@@ -982,7 +1002,7 @@ def safe_get_playlist(playlist_id, limit=200):
 def probe_duration(path):
     """Точная длительность локального файла через ffprobe (сек) или None."""
     try:
-        out = subprocess.check_output(
+        out = check_output_hidden(
             ['ffprobe', '-v', 'quiet', '-show_entries', 'format=duration',
              '-of', 'default=noprint_wrappers=1:nokey=1', path],
             timeout=8, stderr=subprocess.DEVNULL)
@@ -2829,7 +2849,7 @@ def dj_thread():
 
                         try:
                             with proc_lock:
-                                current_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=ff_log_file)
+                                current_proc = spawn_hidden(cmd, stdout=subprocess.PIPE, stderr=ff_log_file)
                                 # MP3-генератор распознаёт целые кадры: блоки не
                                 # должны рваться посреди кадра на стыках
                                 reader = Mp3FrameReader(current_proc.stdout)
