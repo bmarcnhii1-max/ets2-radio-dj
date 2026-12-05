@@ -12,12 +12,31 @@ def test_accepts_real_application_id_shape():
 
 def test_activity_prefers_track_over_station():
     track = {"title": "Утро", "artist": "Дайте танк", "is_paused": False,
-             "duration": 147, "current_time": 62, "is_station": False}
+             "duration": 147, "duration_known": True,
+             "current_time": 62, "is_station": False}
     act = build_discord_activity(track, now=1_000_000)
     assert act["details"] == "Утро"
     assert act["state"] == "Дайте танк"
     assert act["start"] == 1_000_000 - 62
     assert act["end"] == 1_000_000 - 62 + 147
+
+
+def test_unknown_duration_still_shows_bar_with_fallback_total():
+    track = {"title": "Утро", "artist": "Дайте танк", "is_paused": False,
+             "duration": 180, "duration_known": False,
+             "current_time": 62, "is_station": False}
+    act = build_discord_activity(track, now=1_000_000)
+    assert act["start"] == 1_000_000 - 62
+    assert act["end"] == 1_000_000 - 62 + 180
+
+
+def test_overrun_stream_keeps_bar_with_clamped_counter():
+    track = {"title": "Утро", "artist": "Дайте танк", "is_paused": False,
+             "duration": 122, "duration_known": True,
+             "current_time": 200, "is_station": False}
+    act = build_discord_activity(track, now=1_000_000)
+    assert act["end"] >= act["start"]
+    assert act["end"] == 1_000_000
 
 
 def test_station_track_yields_no_activity():
