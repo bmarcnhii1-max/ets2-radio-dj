@@ -166,6 +166,17 @@ def get_js_runtimes():
 
 JS_RUNTIMES = get_js_runtimes()
 
+# Куки YouTube для yt-dlp (обход "Sign in to confirm you're not a bot"):
+# файл Netscape-экспорта рядом с server.py. Имя по умолчанию yt_cookies.txt,
+# переопределяется env YTDL_COOKIEFILE. Файл приватный (см. .gitignore).
+YTDL_COOKIE_FILE = os.path.join(BASE_DIR, "yt_cookies.txt")
+
+
+def ydl_cookiefile():
+    p = os.environ.get("YTDL_COOKIEFILE") or YTDL_COOKIE_FILE
+    return p if p and os.path.exists(p) else None
+
+
 # Надежные дефолтные опции для yt-dlp (легкий аудиопоток m4a, устойчивый клиент ios/mweb)
 def get_ydl_base_opts(extra=None):
     opts = {
@@ -182,6 +193,9 @@ def get_ydl_base_opts(extra=None):
     }
     if JS_RUNTIMES:
         opts['js_runtimes'] = JS_RUNTIMES
+    cookiefile = ydl_cookiefile()
+    if cookiefile:
+        opts['cookiefile'] = cookiefile
     if extra:
         opts.update(extra)
     return opts
