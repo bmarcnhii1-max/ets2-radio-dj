@@ -173,8 +173,154 @@ YTDL_COOKIE_FILE = os.path.join(BASE_DIR, "yt_cookies.txt")
 
 
 def ydl_cookiefile():
-    p = os.environ.get("YTDL_COOKIEFILE") or YTDL_COOKIE_FILE
-    return p if p and os.path.exists(p) else None
+    manual = os.environ.get("YTDL_COOKIEFILE") or YTDL_COOKIE_FILE
+    if manual and os.path.exists(manual):
+        return manual
+    try:
+        if (not os.path.exists(YTDL_APP_COOKIE_FILE)
+                or _newest_session_mtime() > os.path.getmtime(YTDL_APP_COOKIE_FILE)):
+            sync_app_cookies_to_ytdl()
+    except Exception:
+        pass
+    if os.path.exists(YTDL_APP_COOKIE_FILE):
+        return YTDL_APP_COOKIE_FILE
+    return None
+
+
+# Куки логина из самого приложения (вкладка Cookie / browser.json) для yt-dlp:
+# ручной yt_cookies.txt приоритетнее, это — автоматический fallback.
+YTDL_APP_COOKIE_FILE = os.path.join(BASE_DIR, "yt_app_cookies.txt")
+YTDL_COOKIE_EXPIRY = 2147483647
+_COOKIE_ATTRS = frozenset({
+    "expires", "max-age", "path", "domain", "samesite",
+    "secure", "httponly", "partitioned",
+})
+
+
+def cookie_header_to_netscape(header):
+    lines = []
+    for part in str(header or "").replace("\r", " ").replace("\n", " ").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        name, value = name.strip(), value.strip().strip('"')
+        if not name or not value or "=" in name or " " in name:
+            continue
+        if name.startswith("$") or name.lower() in _COOKIE_ATTRS:
+            continue
+        lines.append(f".youtube.com\tTRUE\t/\tTRUE\t{YTDL_COOKIE_EXPIRY}\t{name}\t{value}")
+    return lines
+
+
+def _newest_session_mtime():
+    newest = 0.0
+    try:
+        for fn in os.listdir(BASE_DIR):
+            if fn.startswith("session_") and fn.endswith(".json"):
+                newest = max(newest, os.path.getmtime(os.path.join(BASE_DIR, fn)))
+    except Exception:
+        pass
+    return newest
+
+
+def _app_cookie_sources():
+    """(path, cookie_header) из логинов приложения: сначала активный
+    browser-профиль, затем любой session-файл с ютуб-куками."""
+    order = []
+    try:
+        info = profiles_data.get(active_profile_name) or {}
+        sf = info.get("session_file") or ""
+        if info.get("type") == "browser" and sf:
+            order.append(sf if os.path.isabs(sf) else os.path.join(BASE_DIR, sf))
+    except Exception:
+        pass
+    try:
+        session_files = [fn for fn in os.listdir(BASE_DIR)
+                         if fn.startswith("session_") and fn.endswith(".json")]
+        # свежие вперед: перевыпущенные куки побеждают старые
+        session_files.sort(
+            key=lambda fn: os.path.getmtime(os.path.join(BASE_DIR, fn)),
+            reverse=True)
+        for fn in session_files:
+            order.append(os.path.join(BASE_DIR, fn))
+    except Exception:
+        pass
+    seen = set()
+    for path in order:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            header = data.get("cookie", "") if isinstance(data, dict) else ""
+            if header and re.search(
+                    r'(?:^|;\s*)(?:SID|HSID|SSID|SAPISID|__Secure-\d?PAPISID|__Secure-\d?PSID)\s*=', header):
+                yield path, header
+        except Exception:
+            continue
+
+
+def sync_app_cookies_to_ytdl():
+    """Экспорт куки логина приложения → YTDL_APP_COOKIE_FILE (Netscape).
+    Возвращает число кук или 0."""
+    for _, header in _app_cookie_sources():
+        lines = cookie_header_to_netscape(header)
+        if lines:
+            try:
+                with open(YTDL_APP_COOKIE_FILE, "w", encoding="utf-8") as f:
+                    f.write("# Netscape HTTP Cookie File\n# exported from ETS2 Radio DJ app login\n")
+                    f.write("\n".join(lines) + "\n")
+                return len(lines)
+            except Exception:
+                return 0
+    return 0
+
+
+_BROWSER_PROBE = {"done": False, "choice": None}
+
+
+class _SilentLogger:
+    def debug(self, *a, **k):
+        pass
+
+    def info(self, *a, **k):
+        pass
+
+    def warning(self, *a, **k):
+        pass
+
+    def error(self, *a, **k):
+        pass
+
+
+def _browser_candidates():
+    return [b.strip().lower()
+            for b in os.environ.get("YTDL_BROWSERS", "chrome,edge").split(",")
+            if b.strip()]
+
+
+def ydl_browser_choice():
+    """Первый браузер с ютуб-куками (Chrome → Edge). Пробуем один раз,
+    ручной yt_cookies.txt всегда приоритетнее (см. get_ydl_base_opts)."""
+    if _BROWSER_PROBE["done"]:
+        return _BROWSER_PROBE["choice"]
+    _BROWSER_PROBE["done"] = True
+    try:
+        from yt_dlp.cookies import extract_cookies_from_browser
+    except Exception:
+        return None
+    for name in _browser_candidates():
+        try:
+            jar = extract_cookies_from_browser(name, logger=_SilentLogger())
+            if any("youtube" in (getattr(c, "domain", "") or "") for c in jar):
+                _BROWSER_PROBE["choice"] = name
+                print(f"[yt-dlp] cookies from browser: {name}", flush=True)
+                return name
+        except Exception:
+            continue
+    return None
 
 
 # Надежные дефолтные опции для yt-dlp (легкий аудиопоток m4a, устойчивый клиент ios/mweb)
@@ -196,6 +342,10 @@ def get_ydl_base_opts(extra=None):
     cookiefile = ydl_cookiefile()
     if cookiefile:
         opts['cookiefile'] = cookiefile
+    else:
+        browser = ydl_browser_choice()
+        if browser:
+            opts['cookiesfrombrowser'] = (browser, None, None, None)
     if extra:
         opts.update(extra)
     return opts

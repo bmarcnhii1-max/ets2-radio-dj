@@ -5,6 +5,7 @@ session_*.json
 browser.json
 test_cookies.txt
 yt_cookies.txt
+yt_app_cookies.txt
 profiles.json
 favorites.json
 history.json
