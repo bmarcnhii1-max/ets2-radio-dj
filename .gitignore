@@ -4,6 +4,7 @@ token_*_oauth.json
 session_*.json
 browser.json
 test_cookies.txt
+yt_cookies.txt
 profiles.json
 favorites.json
 history.json
@@ -43,6 +44,8 @@ RadioWidget/.vs/
 backups/
 _*.ps1
 install_radio.exe
+
+.worktrees/
 
 # --- Rust сборка ---
 installer-rust/target/
