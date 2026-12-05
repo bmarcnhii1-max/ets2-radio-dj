@@ -27,7 +27,7 @@ static BUNDLE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../E
 static BUNDLE: &[u8] = &[];
 
 const STREAM_ENTRY: &str = "http://127.0.0.1:5000/radio.mp3|YT Automix DJ|Custom|RU|128|1";
-const APP_VERSION: &str = "1.3.2";
+const APP_VERSION: &str = "1.3.3";
 
 // ---- Палитра: та же «Quiet mono», что в веб-панели ----
 const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0F, 0x11);
@@ -351,10 +351,10 @@ mod version_tests {
     use super::{newer, APP_VERSION};
 
     #[test]
-    fn release_v132_matches_internal_version() {
+    fn release_v133_matches_internal_version() {
+        assert!(!newer("v1.3.3", APP_VERSION));
         assert!(!newer("v1.3.2", APP_VERSION));
-        assert!(!newer("v1.3.1", APP_VERSION));
-        assert_eq!(APP_VERSION, "1.3.2");
+        assert_eq!(APP_VERSION, "1.3.3");
         assert!(newer("v1.3.0", "1.2"));
 
 

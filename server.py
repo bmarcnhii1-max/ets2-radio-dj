@@ -3132,6 +3132,15 @@ def overlay_page():
 # Заведомо нерабочий плейсхолдер, который раньше был зашит в код.
 # Настоящий ID берётся из Discord Developer Portal (application id, 17-20 цифр).
 DISCORD_PLACEHOLDER_CLIENT_IDS = frozenset({"1299153000000000000"})
+# Общий Discord-app проекта: работает у всех из коробки, свой id — поверх в настройках.
+DISCORD_CLIENT_ID_DEFAULT = "1578792670048944259"
+
+
+def resolve_discord_client_id(configured=None):
+    s = str(configured if configured is not None else app_config.get("discord_client_id") or "").strip()
+    if is_valid_discord_client_id(s):
+        return s
+    return DISCORD_CLIENT_ID_DEFAULT
 
 
 def is_valid_discord_client_id(value):
@@ -3164,13 +3173,18 @@ def build_discord_activity(track, now):
         now = 0
     if bool((track or {}).get("is_paused")):
         return {"details": title[:128], "state": (artist[:128] if artist else "Пауза"),
-                "large_text": "ETS2 Radio DJ", "small_text": "paused"}
-    if dur and cur <= dur:
-        return {"details": title[:128], "state": artist[:128] if artist else "",
-                "large_text": "ETS2 Radio DJ",
-                "start": now - cur, "end": now - cur + dur}
+                "large_text": "ETS2 Radio DJ", "large_image": "logo",
+                "small_image": "pause", "small_text": "Пауза"}
+    # Бар как у музыкальных ботов: конец шлём всегда (при неизвестной
+    # длительности в duration уже лежит fallback 180). Счётчик клампим,
+    # чтобы перебег за метаданные не гасил бар.
+    if dur <= 0:
+        dur = 180
+    cur = max(0, min(cur, dur))
     return {"details": title[:128], "state": artist[:128] if artist else "",
-            "large_text": "ETS2 Radio DJ", "start": now}
+            "large_text": "ETS2 Radio DJ", "large_image": "logo",
+            "small_image": "play", "small_text": "Играет",
+            "start": now - cur, "end": now - cur + dur}
 
 
 def discord_rpc_thread():
@@ -3199,16 +3213,7 @@ def discord_rpc_thread():
                 last_signature = None
             continue
 
-        client_id = str(app_config.get("discord_client_id") or "").strip()
-        if not is_valid_discord_client_id(client_id):
-            if rpc_connected and rpc:
-                try:
-                    rpc.close()
-                except Exception:
-                    pass
-                rpc_connected = False
-                last_signature = None
-            continue
+        client_id = resolve_discord_client_id()
 
         track = current_track_info
         now = time.time()
