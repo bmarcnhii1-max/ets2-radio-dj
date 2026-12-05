@@ -1,7 +1,11 @@
 """Shared Discord application: default client id + logo/play/pause assets."""
+from pypresence import ActivityType
+
 from server import (
+    DISCORD_ACTIVITY_TYPE,
     DISCORD_CLIENT_ID_DEFAULT,
     build_discord_activity,
+    discord_resend_interval,
     is_valid_discord_client_id,
     resolve_discord_client_id,
 )
@@ -14,6 +18,15 @@ def test_default_client_id_is_the_shared_app():
 
 def test_empty_config_falls_back_to_shared_app():
     assert resolve_discord_client_id("") == DISCORD_CLIENT_ID_DEFAULT
+
+
+def test_activity_type_is_listening_like_music_bots():
+    assert DISCORD_ACTIVITY_TYPE == ActivityType.LISTENING.value == 2
+
+
+def test_playing_resends_fast_so_bar_never_freezes():
+    assert discord_resend_interval(False) == 5
+    assert discord_resend_interval(True) == 15
 
 
 def test_activity_uses_logo_and_play_pause_assets():

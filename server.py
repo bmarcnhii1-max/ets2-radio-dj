@@ -3134,6 +3134,15 @@ def overlay_page():
 DISCORD_PLACEHOLDER_CLIENT_IDS = frozenset({"1299153000000000000"})
 # Общий Discord-app проекта: работает у всех из коробки, свой id — поверх в настройках.
 DISCORD_CLIENT_ID_DEFAULT = "1578792670048944259"
+# Type 2 = "Listening to" (как у музыкальных ботов): только он рисует
+# полосу прогресса; Playing даёт один счётчик. Проверено на эталоне.
+DISCORD_ACTIVITY_TYPE = 2
+
+
+def discord_resend_interval(paused):
+    # Discord сам считает прогресс от start-штампа и замирает на end:
+    # пока играет — ресендим каждые 5с, чтобы бар ресинкался.
+    return 15 if paused else 5
 
 
 def resolve_discord_client_id(configured=None):
@@ -3191,7 +3200,7 @@ def discord_rpc_thread():
     """Показывает текущий трек в статусе Discord. pypresence опционален:
     не установлен или Discord не запущен — фича тихо выключается."""
     try:
-        from pypresence import Presence
+        from pypresence import ActivityType, Presence
     except ImportError:
         print("[Discord] pypresence не установлен (pip install pypresence) — Rich Presence выключен")
         return
@@ -3236,8 +3245,9 @@ def discord_rpc_thread():
             dur = 0
         signature = (title, artist, bool(track.get("is_paused")), dur)
 
-        # Discord RPC не любит обновления чаще ~15с, но смена трека/паузы — сразу
-        if signature == last_signature and now - last_update < 15:
+        # Смена трека/паузы — сразу; steady playback — ресенд по таймеру,
+        # чтобы бар не замирал на конце (см. discord_resend_interval).
+        if signature == last_signature and now - last_update < discord_resend_interval(bool(track.get("is_paused"))):
             continue
 
         try:
@@ -3252,7 +3262,9 @@ def discord_rpc_thread():
             continue  # Discord не запущен — попробуем позже
 
         try:
-            rpc.update(**activity)
+            resp = rpc.update(activity_type=ActivityType.LISTENING, **activity)
+            if isinstance(resp, dict) and (resp.get("error") or resp.get("data", {}).get("code")):
+                print(f"[Discord] rejected: {resp}")
             last_signature = signature
             last_update = now
         except Exception as e:
