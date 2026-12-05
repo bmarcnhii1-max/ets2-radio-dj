@@ -18,7 +18,12 @@ fn main() {
     println!("cargo:rerun-if-changed=../overlay.html");
     println!("cargo:rerun-if-changed=../smtc_bridge.ps1");
 
-    if Path::new("../install_icon.ico").exists() {
+    // Иконка трекается в репо (app.ico), а не в игноре — иначе exe без лого.
+    if Path::new("app.ico").exists() {
+        let mut res = winres::WindowsResource::new();
+        res.set_icon("app.ico");
+        res.compile().expect("failed to compile resources");
+    } else if Path::new("../install_icon.ico").exists() {
         let mut res = winres::WindowsResource::new();
         res.set_icon("../install_icon.ico");
         res.compile().expect("failed to compile resources");

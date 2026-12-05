@@ -27,7 +27,7 @@ static BUNDLE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../E
 static BUNDLE: &[u8] = &[];
 
 const STREAM_ENTRY: &str = "http://127.0.0.1:5000/radio.mp3|YT Automix DJ|Custom|RU|128|1";
-const APP_VERSION: &str = "1.3.1";
+const APP_VERSION: &str = "1.3.2";
 
 // ---- Палитра: та же «Quiet mono», что в веб-панели ----
 const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0F, 0x11);
@@ -351,10 +351,10 @@ mod version_tests {
     use super::{newer, APP_VERSION};
 
     #[test]
-    fn release_v131_matches_internal_version() {
+    fn release_v132_matches_internal_version() {
+        assert!(!newer("v1.3.2", APP_VERSION));
         assert!(!newer("v1.3.1", APP_VERSION));
-        assert!(!newer("v1.3.0", APP_VERSION));
-        assert_eq!(APP_VERSION, "1.3.1");
+        assert_eq!(APP_VERSION, "1.3.2");
         assert!(newer("v1.3.0", "1.2"));
 
 
@@ -854,8 +854,7 @@ fn tray_worker(app_dir: PathBuf, rt: Arc<Mutex<Runtime>>) {
                 }
                 TrayCmd::OpenPanel => proc::open_url("http://127.0.0.1:5000"),
                 TrayCmd::Restart => {
-                    proc::kill_server();
-                    let _ = proc::spawn_server(&app_dir);
+                    proc::restart_server(&app_dir);
                 }
                 TrayCmd::ToggleAutostart => {
                     if proc::autostart_enabled() {
@@ -897,6 +896,16 @@ fn main() -> eframe::Result<()> {
             Box::new(InstallerApp { state, auto_start, started: false })
         }));
     }
+
+    // Второй экземпляр: не деремся за порт/сервер, а открываем панель и выходим.
+    // Иначе два супервизора по очереди глушат чужой server.py — «сама перезапускается».
+    let _single = match proc::try_acquire_single_instance() {
+        Some(g) => g,
+        None => {
+            proc::open_url("http://127.0.0.1:5000");
+            return Ok(());
+        }
+    };
 
     // Лаунчер: канал трея создаём ДО трея
     let (tx, rx) = channel();
