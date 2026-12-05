@@ -69,4 +69,4 @@ if (-not (Test-Path -LiteralPath $registeredManifest)) {
 Add-AppxPackage -Register $registeredManifest -ForceApplicationShutdown
 Write-Output ""
 Write-Output "DONE. Open Game Bar with Win+G -> widgets button -> 'ETS2 Radio DJ' -> pin it."
-Write-Output "Make sure the radio server is running (start_radio.bat)."
+Write-Output "Launch the app to start the radio server."

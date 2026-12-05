@@ -299,7 +299,7 @@ namespace RadioWidget
                 if (pollFails >= 2)
                 {
                     TitleText.Text = "Сервер не запущен";
-                    ArtistText.Text = "Запусти start_radio.bat";
+                    ArtistText.Text = "Запусти приложение";
                 }
             }
         }
