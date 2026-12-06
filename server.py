@@ -392,15 +392,6 @@ def get_ydl_base_opts(extra=None):
         'socket_timeout': 10,
         'retries': 3,
         'format': 'ba[ext=m4a]/ba/b',
-        'extractor_args': {
-            'youtube': {
-                # только клиенты с SUPPORTS_COOKIES без PO-токенов:
-                # нативные android/ios при куках пропускаются, *_music
-                # мобильных больше нет, а web_music требует GVS PO Token —
-                # иначе yt-dlp остаётся без форматов и треки скипаются.
-                'player_client': ['web', 'mweb', 'tv']
-            }
-        },
         # EJS-решатель JS-челленджей (signature/n): без него YouTube отвечает
         # "The page needs to be reloaded" и форматов нет вообще.
         'remote_components': {'ejs:github'},
