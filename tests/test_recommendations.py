@@ -27,8 +27,9 @@ def test_genre_match_raises_unknown_artist_with_truthful_reason(monkeypatch):
     monkeypatch.setattr(server, "get_artist_tags", lambda artist, fetch=True: ["shoegaze"] if artist == "New Artist" else [])
 
     score, reason = server.score_candidate_pick("p", {"artist": "New Artist"})
+    baseline, _ = server.score_candidate_pick("p", {"artist": "No Tags"})
 
-    assert score > 1.0
+    assert score > baseline
     assert reason == "Знакомый звук: shoegaze"
 
 

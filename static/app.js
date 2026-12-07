@@ -1762,7 +1762,7 @@ async function loadOAuthClient() {
     const res = await fetch('/api/oauth/client');
     const data = await res.json();
     if (data.client_id) document.getElementById('clientIdInput').value = data.client_id;
-    if (data.client_secret) document.getElementById('clientSecretInput').value = data.client_secret;
+    if (data.client_secret_set) document.getElementById('clientSecretInput').placeholder = 'сохранён — оставь пустым, чтобы не менять';
     const note = document.getElementById('oauthCredsNote');
     if (note) note.style.display = data.configured ? 'none' : 'block';
   } catch (e) {}

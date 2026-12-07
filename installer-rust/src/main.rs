@@ -27,7 +27,7 @@ static BUNDLE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../E
 static BUNDLE: &[u8] = &[];
 
 const STREAM_ENTRY: &str = "http://127.0.0.1:5000/radio.mp3|YT Automix DJ|Custom|RU|128|1";
-const APP_VERSION: &str = "1.3.6";
+const APP_VERSION: &str = "1.3.7";
 
 // ---- Палитра: та же «Quiet mono», что в веб-панели ----
 const BG: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0F, 0x11);
@@ -161,7 +161,8 @@ fn install_widget(app_dir: &PathBuf) -> Result<(StepState, String), String> {
     if !manifest.exists() {
         return Ok((StepState::Warn, "пакет виджета не в бандле".into()));
     }
-    let ps = format!("Add-AppxPackage -Register '{}' -ForceApplicationShutdown", manifest.display());
+    let ps = format!("Add-AppxPackage -Register '{}' -ForceApplicationShutdown",
+        manifest.display().to_string().replace('\'', "''"));
     let _ = proc::run_hidden("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])?;
     let ok = proc::output_hidden("powershell", &[
         "-NoProfile", "-Command",
@@ -241,7 +242,10 @@ fn run_install(state: Arc<Mutex<InstallState>>) {
         // 3. автозапуск
         state.lock().unwrap().mark(2, StepState::Active, "");
         if opts.autostart {
-            match proc::enable_autostart(&app_dir) {
+            // Сначала кладём лаунчер в app_dir: иначе автозапуск в первый
+            // раз пропишет pythonw server.py без трея и супервизора.
+            let deployed = proc::deploy_launcher(&app_dir);
+            match deployed.and_then(|()| proc::enable_autostart(&app_dir)) {
                 Ok(()) => state.lock().unwrap().mark(2, StepState::Done, "при входе в Windows"),
                 Err(e) => state.lock().unwrap().mark(2, StepState::Warn, &e),
             }
@@ -351,10 +355,10 @@ mod version_tests {
     use super::{newer, APP_VERSION};
 
     #[test]
-    fn release_v136_matches_internal_version() {
+    fn release_v137_matches_internal_version() {
+        assert!(!newer("v1.3.7", APP_VERSION));
         assert!(!newer("v1.3.6", APP_VERSION));
-        assert!(!newer("v1.3.5", APP_VERSION));
-        assert_eq!(APP_VERSION, "1.3.6");
+        assert_eq!(APP_VERSION, "1.3.7");
         assert!(newer("v1.3.0", "1.2"));
 
 
@@ -666,6 +670,8 @@ struct LauncherApp {
     logs_scroll_to_end: bool,
     // --tray: скрыть окно на первом кадре (до этого viewport ещё не существует)
     hide_on_start: bool,
+    tray: Option<tray::TrayHandle>,
+    tray_status: Option<ServerStatus>,
 }
 
 impl eframe::App for LauncherApp {
@@ -705,6 +711,22 @@ impl eframe::App for LauncherApp {
             let rt = self.rt.lock().unwrap();
             (rt.status, rt.update.clone())
         };
+
+        // Иконка/текст трея следуют за статусом сервера.
+        if self.tray_status != Some(status) {
+            self.tray_status = Some(status);
+            if let Some(h) = &self.tray {
+                let (color, label, tip) = match status {
+                    ServerStatus::Running => ([0x1D, 0xB9, 0x54, 255], "Радио работает в фоне", "ETS2 Radio DJ — работает"),
+                    ServerStatus::Starting => ([0xF2, 0xC1, 0x4B, 255], "Радио запускается…", "ETS2 Radio DJ — запускается"),
+                    ServerStatus::Failed => ([0xE5, 0x48, 0x48, 255], "Сервер не запустился", "ETS2 Radio DJ — ошибка, смотри server.log"),
+                    ServerStatus::Checking => ([0x9A, 0xA0, 0xA8, 255], "Проверяю радио…", "ETS2 Radio DJ"),
+                };
+                h.status_item.set_text(label);
+                let _ = h.icon.set_icon(Some(tray::status_icon(color)));
+                let _ = h.icon.set_tooltip(Some(tip));
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(BG))
@@ -938,7 +960,6 @@ fn main() -> eframe::Result<()> {
         let _ = h.icon.set_tooltip(Some("ETS2 Radio DJ — работает"));
         let _ = h.icon.set_icon(Some(tray::status_icon([0x1D, 0xB9, 0x54, 255])));
     }
-    let _tray = tray_handle;
 
     let start_hidden = std::env::args().any(|a| a == "--tray");
     let options = eframe::NativeOptions {
@@ -960,6 +981,8 @@ fn main() -> eframe::Result<()> {
             logs: None,
             logs_scroll_to_end: false,
             hide_on_start: start_hidden,
+            tray: tray_handle.ok(),
+            tray_status: None,
         })
     }))
 }

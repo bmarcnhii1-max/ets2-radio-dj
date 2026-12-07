@@ -39,7 +39,7 @@ def run_hidden_cmd(*args, **kwargs):
 def check_output_hidden(*args, **kwargs):
     return subprocess.check_output(*args, **_hidden_kwargs(kwargs))
 import time
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from ytmusicapi import YTMusic
 from ytmusicapi.auth.oauth import OAuthCredentials
 from ytmusicapi.helpers import sapisid_from_cookie, get_authorization
@@ -53,6 +53,33 @@ app = Flask(__name__,
             static_url_path='/static',
             template_folder='.')
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+
+
+def _json_dict():
+    """Тело запроса как dict. Не-dict JSON отклоняем 400, а не роняем 500."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        abort(400, description="JSON body must be an object")
+    return data
+
+
+@app.before_request
+def _reject_foreign_host():
+    # Защита от DNS-rebinding: чужой домен, указывающий на 127.0.0.1,
+    # не должен управлять API. В LAN-режиме сеть разрешена явно.
+    if os.environ.get("RADIO_ALLOW_LAN") == "1":
+        return None
+    host = (request.host or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:host.find("]")] if "]" in host else host[1:]
+    else:
+        host = host.rsplit(":", 1)[0]
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return jsonify({"ok": False, "error": "Host не разрешён"}), 403
+    return None
+
 
 @app.errorhandler(413)
 def request_too_large(_error):
@@ -148,8 +175,9 @@ def atomic_json_dump(path, data, indent=2):
 def save_config():
     try:
         with state_lock:
-            snapshot = dict(app_config)
-        atomic_json_dump(CONFIG_FILE, snapshot)
+            # Держим блокировку и на записи: иначе два потока снимут
+            # снапшоты в обратном порядке и на диск ляжет старое состояние.
+            atomic_json_dump(CONFIG_FILE, dict(app_config))
     except Exception:
         pass
 
@@ -329,7 +357,7 @@ def ytdlp_cookies_status():
 
 @app.route('/api/cookies/ytdlp', methods=['POST'])
 def ytdlp_cookies_save():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     try:
         count = save_ytdlp_cookie_file(data.get("cookies"))
     except ValueError as e:
@@ -719,8 +747,8 @@ class Mp3FrameReader:
         while True:
             data = self._stream.read(self._read_size)
             if not data:
-                rest, self._buf = self._buf, b""
-                return rest
+                tail, self._buf = self._buf, b""
+                return self._whole_frames(tail)
             self._buf += data
             out = []
             pos = 0
@@ -748,6 +776,24 @@ class Mp3FrameReader:
                 self._buf = b""
                 return b""
 
+    @staticmethod
+    def _whole_frames(buf):
+        """Только целые MP3-кадры из буфера (обрезанный хвост отбрасываем)."""
+        out, pos, n = [], 0, len(buf)
+        while pos + 4 <= n:
+            fsize = mp3_frame_size(buf, pos)
+            if fsize <= 0:
+                nxt = buf.find(b"\xff", pos + 1)
+                if nxt < 0:
+                    break
+                pos = nxt
+                continue
+            if pos + fsize > n:
+                break
+            out.append(buf[pos:pos + fsize])
+            pos += fsize
+        return b"".join(out)
+
 radio_inflight = 0
 # Во время пересборки/перехода (seek, смена трека, громкость) этот флаг
 # заставляют dj_thread дослать тишину и не гонять звук от старого ffmpeg.
@@ -766,6 +812,45 @@ STREAM_READ_TIMEOUT_USEC = 6000000
 # Сторож: сколько секунд без аудио считаем зависанием и пересобираем трек.
 # Должен быть чуть больше rw_timeout, чтобы не драться с ffmpeg.
 STREAM_STALL_LIMIT_SEC = 8
+def should_retry_midstream(input_source, duration_known, dur, elapsed, retry_used):
+    """Один повтор посреди трека: свежий URL с текущей позиции."""
+    try:
+        dur = int(dur)
+        elapsed = float(elapsed)
+    except (TypeError, ValueError):
+        return False
+    return (str(input_source).startswith('http')
+            and bool(duration_known) and dur > 30
+            and elapsed < dur * 0.9 and not retry_used)
+
+
+def ffmpeg_play_cmd(input_source, seek, bitrate):
+    """Команда DJ-плеера. Сетевые опции - только перед HTTP-входом."""
+    cmd = ['ffmpeg', '-nostdin']
+    if str(input_source).startswith('http'):
+        # -reconnect* ВЫКЛЮЧЕНЫ намеренно: любой из них держит
+        # мёртвое соединение 119+ с вместо мгновенного выхода по
+        # -rw_timeout (замерено). Переподключением занимается
+        # dj_thread: он знает позицию трека и берёт свежий URL.
+        cmd.extend(['-rw_timeout', str(STREAM_READ_TIMEOUT_USEC)])
+    cmd.extend([
+        '-probesize', '65536',
+        '-analyzeduration', '200000',
+        '-ss', str(seek),
+        '-re',
+        '-i', input_source,
+        '-af', volume_af(),
+    ] + MP3_MUXER_ARGS + [
+        '-f', 'mp3',
+        '-acodec', 'libmp3lame',
+        '-b:a', bitrate,
+        '-ar', '44100',
+        '-ac', '2',
+        'pipe:1'
+    ])
+    return cmd
+
+
 ALLOWED_BITRATES = {"128k", "192k", "256k"}
 CACHE_EXTS = ("m4a", "webm", "mp4", "opus", "ogg")
 # Мусорные расширения: обрывки недокачанных закачек yt-dlp (.part, .ytdl).
@@ -788,15 +873,33 @@ def flush_listeners(pad_silence=True):
             except Exception:
                 pass
 
-def push_silence(seconds=1.0, bitrate="128k"):
+def push_silence(seconds=1.0, bitrate=None):
     """Шлёт ровно ~seconds секунд тишины кадрами текущего битрейта.
     Используется в паузах (смена трека, пересборка ffmpeg, ожидание), чтобы
     декодер в ETS2 не терял синхронизацию и не «догонял» поток."""
-    per_sec = 26  # 44.1 kHz MP3-кадр = 1152 сэмпла ≈ 26.1 кадра в секунду
+    per_sec = 44100 / 1152  # ≈ 38.3 кадра в секунду
     frames = max(1, int(per_sec * max(0.0, float(seconds))))
-    frame = current_silence_frame()
+    if bitrate:
+        try:
+            kbps = int(str(bitrate).rstrip("k"))
+        except (TypeError, ValueError):
+            kbps = 128
+        frame = (SILENCE_FRAMES.get(kbps) or [MP3_SILENCE_FRAME])[0]
+    else:
+        frame = current_silence_frame()
     for _ in range(frames):
         push_chunk(frame)
+
+_listener_drops = 0
+_listener_drops_lock = threading.Lock()
+
+def _note_listener_drop():
+    global _listener_drops
+    with _listener_drops_lock:
+        _listener_drops += 1
+        n = _listener_drops
+    if n == 1 or n % 500 == 0:
+        print(f"[STREAM] медленный слушатель: пропущено чанков {n}", flush=True)
 
 def push_chunk(chunk):
     # Раньше молча — ни тишины, ни keep-alive не уходили слушателю пока
@@ -814,7 +917,7 @@ def push_chunk(chunk):
             try:
                 q.put_nowait(chunk)
             except Exception:
-                pass
+                _note_listener_drop()
 
 def kill_current_proc():
     global current_proc
@@ -967,6 +1070,34 @@ def play_station_loop(station, restarts=0):
         cur = station_state or {}
     run_id = cur.get("_run")
     ff_start = time.time()
+    stall = {"last": time.time(), "pid": current_proc.pid if current_proc else None}
+
+    def _station_watchdog(stall=stall):
+        while True:
+            time.sleep(1.0)
+            pid = stall.get("pid")
+            if pid is None:
+                return
+            with proc_lock:
+                cur_proc = current_proc
+            if cur_proc is None or cur_proc.pid != pid:
+                return
+            if skip_event.is_set() or seek_event.is_set() or transition_event.is_set():
+                return
+            if current_track_info.get("is_paused"):
+                stall["last"] = time.time()
+                continue
+            if time.time() - stall["last"] > STREAM_STALL_LIMIT_SEC:
+                print(f"[STATION] поток не отдаёт аудио {STREAM_STALL_LIMIT_SEC}с - убиваю ffmpeg", flush=True)
+                with proc_lock:
+                    if current_proc is cur_proc:
+                        try:
+                            cur_proc.kill()
+                        except Exception:
+                            pass
+                return
+
+    threading.Thread(target=_station_watchdog, daemon=True).start()
     while True:
         if skip_event.is_set() or not cmd_queue.empty():
             break
@@ -980,7 +1111,7 @@ def play_station_loop(station, restarts=0):
             while current_track_info.get("is_paused"):
                 if skip_event.is_set() or not cmd_queue.empty():
                     break
-                push_chunk(MP3_SILENCE_FRAME * 38)
+                push_chunk(current_silence_frame() * 38)
                 time.sleep(1.0)
             # сдвигаем старт эфира на длину паузы, чтобы current_time не скакал
             ff_start += time.time() - p_start
@@ -1030,6 +1161,7 @@ def play_station_loop(station, restarts=0):
         if skip_event.is_set() or not cmd_queue.empty():
             break
         current_track_info["current_time"] = int(time.time() - ff_start)
+        stall["last"] = time.time()
         push_chunk(chunk)
     kill_current_proc()
 
@@ -1233,8 +1365,18 @@ def probe_duration(path):
     except Exception:
         return None
 
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def is_safe_video_id(vid):
+    """YouTube id: 11 символов [A-Za-z0-9_-]. Не пускаем '..' и разделители в пути."""
+    return bool(_VIDEO_ID_RE.fullmatch(str(vid or "")))
+
+
 def find_cached_file(vid):
     """Найти файл кеша для videoId (любое известное расширение)."""
+    if not is_safe_video_id(vid):
+        return None
     for ext in CACHE_EXTS:
         p = os.path.join(CACHE_DIR, f"{vid}.{ext}")
         try:
@@ -1302,8 +1444,9 @@ def clean_old_cache(protect_vid=None):
 def save_profiles():
     try:
         with state_lock:
-            snapshot = {name: dict(info) for name, info in profiles_data.items()}
-        atomic_json_dump(PROFILES_FILE, snapshot)
+            # Снимок и запись под одной блокировкой: не теряем только что
+            # добавленный профиль из-за порядка снапшотов.
+            atomic_json_dump(PROFILES_FILE, {name: dict(info) for name, info in profiles_data.items()})
     except Exception as e:
         print("[ERROR] Не удалось сохранить profiles.json:", e)
 
@@ -2017,7 +2160,6 @@ def score_candidate_pick(profile_name, pick, recent_counts=None):
     if not reason:
         if tag_bonus >= 1.0:
             reason = f"Знакомый звук: {best_tag}"
-            score += tag_bonus
         else:
             # Артист неизвестен — небольшой бонус на исследование нового
             reason = "Новое для тебя"
@@ -2581,8 +2723,9 @@ def download_track_bg(vid, done_callback=None, wait_if_in_progress=False):
 
 def get_direct_stream_url(vid):
     now = time.time()
-    if vid in stream_url_cache:
-        exp, url, info = stream_url_cache[vid]
+    entry = stream_url_cache.get(vid)
+    if entry:
+        exp, url, info = entry
         if now < exp and url:
             return url, info
         stream_url_cache.pop(vid, None)
@@ -2707,7 +2850,9 @@ def dj_thread():
                 if task_generation != playback_generation:
                     print("[DJ] Результат задачи устарел (профиль переключился) — выбрасываю")
                     # играющий трек не трогаем; если был cue — отбрасываем
-                    break
+                    # ВАЖНО: continue, а не break: break вышел бы из главного
+                    # цикла dj_thread и навсегда остановил плеер.
+                    continue
                 if not new_tracks:
                     current_track_info["title"] = "Трек не найден!"
                     current_track_info["album"] = ""
@@ -3018,7 +3163,8 @@ def dj_thread():
                         bg_download_pool.submit(download_track_bg, vid)
 
                     skip_event.clear()
-                    seek_event.clear()
+                    # seek_event не чистим: seek мог прийти, пока готовился
+                    # трек; обработчик ниже применит его и сам сбросит.
                     transition_event.clear()
                     flush_listeners(pad_silence=False)
                     push_silence(0.5)
@@ -3036,34 +3182,7 @@ def dj_thread():
 
                         bitrate = app_config.get("bitrate", "128k")
 
-                        cmd = [
-                            'ffmpeg',
-                            '-nostdin',
-                        ]
-                        if str(input_source).startswith('http'):
-                            # -reconnect* ВЫКЛЮЧЕНЫ намеренно: любой из них держит
-                            # мёртвое соединение 119+ с вместо мгновенного выхода по
-                            # -rw_timeout (замерено). Переподключением занимается
-                            # dj_thread: он знает позицию трека и берёт свежий URL,
-                            # поэтому эфир не замирает на минуты.
-                            cmd.extend([
-                                '-rw_timeout', str(STREAM_READ_TIMEOUT_USEC),
-                            ])
-                        cmd.extend([
-                            '-probesize', '65536',
-                            '-analyzeduration', '200000',
-                            '-ss', str(current_seek),
-                            '-re',
-                            '-i', input_source,
-                            '-af', volume_af(),
-                        ] + MP3_MUXER_ARGS + [
-                            '-f', 'mp3',
-                            '-acodec', 'libmp3lame',
-                            '-b:a', bitrate,
-                            '-ar', '44100',
-                            '-ac', '2',
-                            'pipe:1'
-                        ])
+                        cmd = ffmpeg_play_cmd(input_source, current_seek, bitrate)
                         ff_log_path = os.path.join(CACHE_DIR, 'ffmpeg_last.log')
                         try:
                             ff_log_file = open(ff_log_path, 'wb')
@@ -3082,7 +3201,9 @@ def dj_thread():
                                 ff_log_file.close()
                             except Exception:
                                 pass
-                        seek_event.clear()
+                        # seek_event не чистим: иначе seek, пришедший во
+                        # время спавна ffmpeg, теряется. Сбрасывает его
+                        # обработчик после применения.
                         transition_event.clear()
 
                         ff_start = time.time()
@@ -3099,13 +3220,27 @@ def dj_thread():
                                 pid = stall.get("pid")
                                 if pid is None:
                                     return
-                                if current_proc is None or current_proc.pid != pid:
+                                with proc_lock:
+                                    cur = current_proc
+                                if cur is None or cur.pid != pid:
                                     return
                                 if transition_event.is_set() or skip_event.is_set() or seek_event.is_set():
                                     return
+                                if current_track_info.get("is_paused"):
+                                    # Пауза не зависание: ffmpeg жив, вывод просто
+                                    # никто не читает. Не накапливаем счётчик.
+                                    stall["last"] = time.time()
+                                    continue
                                 if time.time() - stall["last"] > STREAM_STALL_LIMIT_SEC:
                                     print(f"[DJ] поток не отдаёт аудио {STREAM_STALL_LIMIT_SEC}с — убиваю ffmpeg", flush=True)
-                                    kill_current_proc()
+                                    # Убиваем именно проверенный процесс, а не
+                                    # «текущий»: за время проверки мог стартовать новый.
+                                    with proc_lock:
+                                        if current_proc is cur:
+                                            try:
+                                                cur.kill()
+                                            except Exception:
+                                                pass
                                     return
 
                         threading.Thread(target=_stall_watchdog, daemon=True).start()
@@ -3156,8 +3291,9 @@ def dj_thread():
                                     resume_from = int(current_track_info.get("current_time") or 0)
                                 except (TypeError, ValueError):
                                     resume_from = 0
-                                target_seek_time = max(0, resume_from)
-                                seek_event.set()
+                                with state_lock:
+                                    target_seek_time = max(0, resume_from)
+                                    seek_event.set()
                                 break
                             if transition_event.is_set():
                                 # Пересборка началась (seek/громкость/переход): звук от
@@ -3205,9 +3341,7 @@ def dj_thread():
                                     _dur = int(current_track_info.get("duration") or 0)
                                 except (TypeError, ValueError):
                                     _dur = 0
-                                if (str(input_source).startswith('http')
-                                        and current_track_info.get("duration_known") and _dur > 30
-                                        and elapsed < _dur * 0.9 and not mid_retry_used):
+                                if should_retry_midstream(input_source, current_track_info.get("duration_known"), _dur, elapsed, mid_retry_used):
                                     mid_retry_used = True
                                     retry_pending = True
                                     stream_url_cache.pop(vid, None)
@@ -3229,8 +3363,11 @@ def dj_thread():
 
                         if seek_event.is_set():
                             retry_pending = False
-                            print(f"[SEEK] пересборка ffmpeg на позиции {target_seek_time}", flush=True)
-                            current_seek = target_seek_time
+                            with state_lock:
+                                target = target_seek_time
+                                seek_event.clear()
+                            print(f"[SEEK] пересборка ffmpeg на позиции {target}", flush=True)
+                            current_seek = target
                             current_track_info["current_time"] = current_seek
                             # Тишина начинается СРАЗУ после kill, а не после спавна
                             # нового ffmpeg (он стартует ~0.3с). Иначе в эфире
@@ -3562,14 +3699,16 @@ def oauth_client_get():
     return jsonify({
         "ok": True,
         "client_id": app_config.get("oauth_client_id", ""),
-        "client_secret": app_config.get("oauth_client_secret", ""),
+        # Секрет наружу не отдаём: он уже сохранён, UI спрашивает только
+        # статус. Ввод нового секрета идёт через /api/oauth/start.
+        "client_secret_set": bool(app_config.get("oauth_client_secret")),
         "configured": bool(app_config.get("oauth_client_id") and app_config.get("oauth_client_secret"))
     })
 
 @app.route('/api/oauth/start', methods=['POST'])
 def oauth_start():
     global current_oauth_flow
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     client_id = sanitize_oauth_input(data.get("client_id", "")) or app_config.get("oauth_client_id", "")
     client_secret = sanitize_oauth_input(data.get("client_secret", "")) or app_config.get("oauth_client_secret", "")
 
@@ -3607,11 +3746,12 @@ def oauth_start():
 @app.route('/api/oauth/poll', methods=['POST'])
 def oauth_poll():
     global current_oauth_flow
-    if not current_oauth_flow:
+    flow = current_oauth_flow
+    if not flow:
         return jsonify({"status": "error", "error": "Сессия устарела"}), 400
 
     try:
-        token = current_oauth_flow["creds"].token_from_code(current_oauth_flow["device_code"])
+        token = flow["creds"].token_from_code(flow["device_code"])
         
         if isinstance(token, dict):
             if "error" in token:
@@ -3619,34 +3759,37 @@ def oauth_poll():
                 if err in ["authorization_pending", "slow_down"]:
                     return jsonify({"status": "pending", "slow_down": err == "slow_down"})
                 err_desc = token.get("error_description", err)
-                current_oauth_flow = None
+                if current_oauth_flow is flow:
+                    current_oauth_flow = None
                 return jsonify({"status": "error", "error": f"Ошибка Google: {err_desc}"})
 
             if "access_token" in token or "refresh_token" in token:
                 token_dict = dict(token)
                 token_dict.pop("refresh_token_expires_in", None)
 
-                profile_name = current_oauth_flow["profile_name"]
+                profile_name = flow["profile_name"]
                 safe_id = hashlib.md5(profile_name.encode('utf-8')).hexdigest()[:10]
                 token_file = os.path.join(BASE_DIR, f"token_{safe_id}_oauth.json")
 
                 atomic_json_dump(token_file, token_dict)
 
-                profiles_data[profile_name] = {
-                    "type": "oauth",
-                    "client_id": current_oauth_flow["client_id"],
-                    "client_secret": current_oauth_flow["client_secret"],
-                    "token_file": token_file,
-                    "user_name": profile_name
-                }
-                # Запоминаем рабочие креды клиента — следующий вход без их ввода
-                app_config["oauth_client_id"] = current_oauth_flow["client_id"]
-                app_config["oauth_client_secret"] = current_oauth_flow["client_secret"]
+                with state_lock:
+                    profiles_data[profile_name] = {
+                        "type": "oauth",
+                        "client_id": flow["client_id"],
+                        "client_secret": flow["client_secret"],
+                        "token_file": token_file,
+                        "user_name": profile_name
+                    }
+                    # Запоминаем рабочие креды клиента — следующий вход без их ввода
+                    app_config["oauth_client_id"] = flow["client_id"]
+                    app_config["oauth_client_secret"] = flow["client_secret"]
                 save_config()
                 save_profiles()
                 set_active_yt_instance(profile_name)
                 clear_picks_cache()
-                current_oauth_flow = None
+                if current_oauth_flow is flow:
+                    current_oauth_flow = None
                 return jsonify({
                     "status": "success",
                     "profile_name": profile_name,
@@ -3802,7 +3945,7 @@ def account_fingerprint(cookie_str):
 
 @app.route('/api/auth/browser', methods=['POST'])
 def auth_browser():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     raw_input = str(data.get("input") or '').strip()
     profile_name = str(data.get("name") or '').strip() or DEFAULT_PROFILE_NAME
 
@@ -4464,7 +4607,7 @@ def get_favorites_endpoint():
 
 @app.route('/api/favorites/toggle', methods=['POST'])
 def toggle_favorite_endpoint():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     video_id = str(data.get("video_id", "")).strip()
     if not video_id:
         video_id = str(current_track_info.get("video_id", "")).strip()
@@ -4488,7 +4631,7 @@ def toggle_favorite_endpoint():
 
 @app.route('/api/like', methods=['POST'])
 def account_like():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     video_id = str(data.get("video_id", "")).strip()
     if not video_id:
         video_id = str(current_track_info.get("video_id", "")).strip()
@@ -4545,7 +4688,7 @@ def taste_blocked_list():
 
 @app.route('/api/taste/block', methods=['POST'])
 def taste_block():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     name = str(data.get("name") or '').strip()
     if not name:
         return jsonify({"ok": False, "error": "Укажи имя артиста"}), 400
@@ -4556,7 +4699,7 @@ def taste_block():
 
 @app.route('/api/taste/unblock', methods=['POST'])
 def taste_unblock():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     key = str(data.get("key") or '').strip()
     if unblock_artist(active_profile_name, key):
         clear_picks_cache()
@@ -4572,7 +4715,7 @@ def get_history_endpoint():
 
 @app.route('/api/queue/reorder', methods=['POST'])
 def reorder_queue():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     order = data.get("video_ids")
     if order is None and "from_index" in data and "to_index" in data:
         try:
@@ -4633,7 +4776,7 @@ def stations_list():
 @app.route('/api/station/play', methods=['POST'])
 def station_play():
     global playback_generation, radio_inflight
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     station_id = str(data.get("id") or '')
     station = next((s for s in get_stations() if s.get("id") == station_id), None)
     if not station:
@@ -4670,7 +4813,7 @@ def playlists_list():
 
 @app.route('/api/playlists/create', methods=['POST'])
 def playlists_create():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     name = str(data.get("name") or '').strip()[:60]
     if not name:
         return jsonify({"ok": False, "error": "Укажи название плейлиста"}), 400
@@ -4683,7 +4826,7 @@ def playlists_create():
 
 @app.route('/api/playlists/add', methods=['POST'])
 def playlists_add():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     playlist_id = str(data.get("playlist_id") or '')
     pl = find_playlist(playlist_id)
     if not pl:
@@ -4702,6 +4845,8 @@ def playlists_add():
             "thumbnail": current_track_info.get("thumbnail"),
             "duration": current_track_info.get("duration")
         }
+    if not is_safe_video_id(vid):
+        return jsonify({"ok": False, "error": "Некорректный video_id"}), 400
     with playlists_lock:
         tracks = [t for t in pl.get("tracks", []) if t.get("videoId") != vid]
         tracks.insert(0, {
@@ -4717,7 +4862,7 @@ def playlists_add():
 
 @app.route('/api/playlists/remove_track', methods=['POST'])
 def playlists_remove_track():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     pl = find_playlist(str(data.get("playlist_id") or ''))
     if not pl:
         return jsonify({"ok": False, "error": "Плейлист не найден"}), 404
@@ -4728,7 +4873,7 @@ def playlists_remove_track():
 
 @app.route('/api/playlists/delete', methods=['POST'])
 def playlists_delete():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     playlist_id = str(data.get("playlist_id") or '')
     with playlists_lock:
         items = playlists_store.get("profiles", {}).get(active_profile_name, [])
@@ -4739,11 +4884,11 @@ def playlists_delete():
 @app.route('/api/playlists/play', methods=['POST'])
 def playlists_play():
     global playback_generation, radio_inflight
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     pl = find_playlist(str(data.get("playlist_id") or ''))
     if not pl:
         return jsonify({"ok": False, "error": "Плейлист не найден"}), 404
-    tracks = [dict(t) for t in pl.get("tracks", []) if t.get("videoId")]
+    tracks = [dict(t) for t in pl.get("tracks", []) if is_safe_video_id(t.get("videoId"))]
     if not tracks:
         return jsonify({"ok": False, "error": "Плейлист пуст"}), 400
     with state_lock:
@@ -4984,15 +5129,16 @@ def ets2_install_stream():
             results.append({"game": f["game"], "path": f["path"], "result": _inject_stream(f["path"])})
         except Exception as e:
             results.append({"game": f["game"], "path": f["path"], "result": "error", "error": str(e)})
-    if not results:
-        return jsonify({"ok": False, "error": "Папки ETS2/ATS в Documents не найдены", "results": results}), 404
-    installed = [r for r in results if r["result"].startswith("installed")]
-    return jsonify({"ok": True, "results": results, "installed": len(installed)})
+    installed = [r for r in results if str(r.get("result", "")).startswith("installed")]
+    already = [r for r in results if r.get("result") == "already"]
+    if not installed and not already:
+        return jsonify({"ok": False, "error": "live_streams.sii не найден ни для ETS2, ни для ATS", "results": results}), 404
+    return jsonify({"ok": True, "results": results, "installed": len(installed), "already": len(already)})
 
 @app.route('/api/change', methods=['POST'])
 def change_track():
     global current_proc, playback_generation, radio_inflight
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     query = str(data.get('query') or '').strip()
     try:
         offset = int(data.get('offset', 0))
@@ -5041,7 +5187,7 @@ def change_track():
 
 @app.route('/api/queue/remove', methods=['POST'])
 def remove_queue_track():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     video_id = str(data.get("video_id", "")).strip()
     remove_current = bool(data.get("current"))
     if remove_current:
@@ -5096,7 +5242,7 @@ def remove_queue_track():
 @app.route('/api/control', methods=['POST'])
 def player_control():
     global target_seek_time, current_proc, current_playing_item, played_vids
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     action = data.get('action')
 
     if action == "skip_to":
@@ -5192,11 +5338,12 @@ def player_control():
             return jsonify({"ok": False, "error": "time должен быть числом"}), 400
         # Клампим по duration только если она точно известна: фиктивные 180 сек
         # раньше обрезали seek на длинных треках из кеша
-        if current_track_info.get("duration_known"):
-            target_seek_time = max(0, min(target, current_track_info["duration"]))
-        else:
-            target_seek_time = max(0, target)
-        seek_event.set()
+        with state_lock:
+            if current_track_info.get("duration_known"):
+                target_seek_time = max(0, min(target, current_track_info["duration"]))
+            else:
+                target_seek_time = max(0, target)
+            seek_event.set()
         transition_event.set()
         flush_listeners(pad_silence=False)
         push_silence(1.0)
@@ -5207,7 +5354,7 @@ def player_control():
 
 @app.route('/api/profiles/switch', methods=['POST'])
 def switch_profile():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     name = data.get('name')
     if name in profiles_data or name == "Гость" or name == DEFAULT_PROFILE_NAME:
         skip_event.set()
@@ -5264,19 +5411,20 @@ def list_profile_channels():
 @app.route('/api/profiles/set_channel', methods=['POST'])
 def set_profile_channel():
     """Привязать профиль к конкретному brand-каналу -> свои реки/история/лайки."""
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     name = data.get("name", active_profile_name)
     channel_id = data.get("channel_id")  # None/"" -> дефолтный канал
-    if name not in profiles_data:
-        return jsonify({"ok": False, "error": "Профиль не найден"}), 404
-    if channel_id:
-        channel_id = str(channel_id).strip()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{3,256}", channel_id):
-            return jsonify({"ok": False, "error": "Неверный channel_id"}), 400
-        profiles_data[name]["channel_id"] = channel_id
-    else:
-        profiles_data[name].pop("channel_id", None)
-        profiles_data[name].pop("channel_handle", None)
+    with state_lock:
+        if name not in profiles_data:
+            return jsonify({"ok": False, "error": "Профиль не найден"}), 404
+        if channel_id:
+            channel_id = str(channel_id).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{3,256}", channel_id):
+                return jsonify({"ok": False, "error": "Неверный channel_id"}), 400
+            profiles_data[name]["channel_id"] = channel_id
+        else:
+            profiles_data[name].pop("channel_id", None)
+            profiles_data[name].pop("channel_handle", None)
     save_profiles()
     # Переподключаем активный инстанс, если меняли его
     if name == active_profile_name:
@@ -5294,35 +5442,38 @@ def set_profile_channel():
 @app.route('/api/profiles/delete', methods=['POST'])
 def delete_profile():
     global active_profile_name
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     name = data.get('name')
-    if name in profiles_data:
-        p_info = profiles_data[name]
+    with state_lock:
+        p_info = dict(profiles_data.get(name) or {}) if name in profiles_data else None
+    if p_info is not None:
         for fkey in ["token_file", "session_file"]:
             fpath = p_info.get(fkey)
             fpath = resolve_path(fpath)
             if not fpath or not os.path.exists(fpath):
                 continue
             # Удаляем файл только если он не используется другими профилями
-            shared = any(
-                n != name and resolve_path(info.get(fkey)) == fpath
-                for n, info in profiles_data.items()
-            )
+            with state_lock:
+                shared = any(
+                    n != name and resolve_path(info.get(fkey)) == fpath
+                    for n, info in profiles_data.items()
+                )
             if shared:
                 continue
             try:
                 os.remove(fpath)
             except Exception:
                 pass
-        del profiles_data[name]
+        with state_lock:
+            profiles_data.pop(name, None)
+            # Очередь профиля хранится отдельно и иначе воскреснет при повторном switch
+            profile_queues.pop(name, None)
         with history_lock:
             history_store.get("profiles", {}).pop(name, None)
             atomic_json_dump(HISTORY_FILE, history_store)
         with favorites_lock:
             favorites_store.get("profiles", {}).pop(name, None)
             atomic_json_dump(FAVORITES_FILE, favorites_store)
-        # Очередь профиля хранится отдельно и иначе воскреснет при повторном switch
-        profile_queues.pop(name, None)
         with playlists_lock:
             playlists_store.get("profiles", {}).pop(name, None)
             save_playlists_store()
@@ -5332,7 +5483,8 @@ def delete_profile():
         save_profiles()
         clear_picks_cache()
         if active_profile_name == name:
-            new_active = list(profiles_data.keys())[0] if profiles_data else DEFAULT_PROFILE_NAME
+            with state_lock:
+                new_active = list(profiles_data.keys())[0] if profiles_data else DEFAULT_PROFILE_NAME
             set_active_yt_instance(new_active)
         return jsonify({"ok": True, "active": active_profile_name})
     return jsonify({"ok": False, "error": "Не найдено"}), 404
@@ -5371,19 +5523,22 @@ def _apply_boost_restart():
 
 @app.route('/api/config', methods=['POST'])
 def update_config():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
+    # Сначала проверяем ВСЁ, потом применяем: иначе часть полей уже
+    # изменилась бы, а запрос вернул 400.
+    new_cache_limit = None
     if "cache_limit" in data:
         try:
-            lim = int(data["cache_limit"])
+            new_cache_limit = max(1, min(100, int(data["cache_limit"])))
         except (ValueError, TypeError):
             return jsonify({"ok": False, "error": "cache_limit должен быть числом"}), 400
-        app_config["cache_limit"] = max(1, min(100, lim))
+    new_bitrate = None
     if "bitrate" in data:
-        b = str(data["bitrate"])
-        if b not in ALLOWED_BITRATES:
+        new_bitrate = str(data["bitrate"])
+        if new_bitrate not in ALLOWED_BITRATES:
             return jsonify({"ok": False, "error": f"bitrate должен быть одним из {sorted(ALLOWED_BITRATES)}"}), 400
-        app_config["bitrate"] = b
     boost_changed = False
+    new_boost = None
     if "volume_boost" in data:
         try:
             v = float(data["volume_boost"])
@@ -5391,24 +5546,47 @@ def update_config():
             return jsonify({"ok": False, "error": "volume_boost должен быть числом"}), 400
         v = max(0.5, min(2.0, v))
         boost_changed = abs(float(app_config.get("volume_boost", "1.0")) - v) > 0.001
-        app_config["volume_boost"] = str(round(v, 2))
+        new_boost = str(round(v, 2))
     eq_changed = False
+    new_eq = None
     if "eq_preset" in data:
-        preset = str(data["eq_preset"])
-        if preset not in {"off", "road", "night", "bass"}:
+        new_eq = str(data["eq_preset"])
+        if new_eq not in {"off", "road", "night", "bass"}:
             return jsonify({"ok": False, "error": "eq_preset должен быть одним из: off, road, night, bass"}), 400
-        eq_changed = app_config.get("eq_preset", "off") != preset
-        app_config["eq_preset"] = preset
-    cache_was = bool(app_config.get("cache_enabled", False))
+        eq_changed = app_config.get("eq_preset", "off") != new_eq
+    new_cache_enabled = None
     if "cache_enabled" in data:
-        app_config["cache_enabled"] = bool(data["cache_enabled"])
+        new_cache_enabled = bool(data["cache_enabled"])
+    new_discord_rpc = None
     if "discord_rpc" in data:
-        app_config["discord_rpc"] = bool(data["discord_rpc"])
+        new_discord_rpc = bool(data["discord_rpc"])
+    new_lastfm = None
+    if "lastfm_api_key" in data:
+        new_lastfm = str(data["lastfm_api_key"] or "").strip()
+    new_discord_cid = None
     if "discord_client_id" in data:
         cid = str(data["discord_client_id"] or "").strip()
         if cid and not is_valid_discord_client_id(cid):
             return jsonify({"ok": False, "error": "discord_client_id: нужен application id из Discord Developer Portal (17-20 цифр)"}), 400
-        app_config["discord_client_id"] = cid
+        new_discord_cid = cid
+
+    cache_was = bool(app_config.get("cache_enabled", False))
+    if new_cache_limit is not None:
+        app_config["cache_limit"] = new_cache_limit
+    if new_bitrate is not None:
+        app_config["bitrate"] = new_bitrate
+    if new_boost is not None:
+        app_config["volume_boost"] = new_boost
+    if new_eq is not None:
+        app_config["eq_preset"] = new_eq
+    if new_cache_enabled is not None:
+        app_config["cache_enabled"] = new_cache_enabled
+    if new_discord_rpc is not None:
+        app_config["discord_rpc"] = new_discord_rpc
+    if new_lastfm is not None:
+        app_config["lastfm_api_key"] = new_lastfm
+    if new_discord_cid is not None:
+        app_config["discord_client_id"] = new_discord_cid
     save_config()
     clean_old_cache(protect_vid=current_track_info.get("video_id"))
     status_cache.pop("stats", None)  # UI сразу увидит эффект очистки
@@ -5421,8 +5599,9 @@ def update_config():
         with boost_restart_lock:
             if boost_restart_timer:
                 boost_restart_timer.cancel()
-            # смена громкости уже в пути — глушим звук сразу, не дожидаясь 1.5 с
-            transition_event.set()
+            # НЕ ставим transition_event здесь: цикл чтения по нему убил бы
+            # ffmpeg и скипнул трек ещё до seek. Тишину и seek ставит
+            # _apply_boost_restart после дебаунса.
             boost_restart_timer = threading.Timer(1.5, _apply_boost_restart)
             boost_restart_timer.daemon = True
             boost_restart_timer.start()
@@ -5455,7 +5634,7 @@ def clear_cache():
 
 @app.route('/api/cache/clean', methods=['POST'])
 def clean_cache_endpoint():
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     try:
         max_age_days = max(0, min(3650, float(data.get("max_age_days", 30))))
     except (TypeError, ValueError):
@@ -5501,15 +5680,15 @@ def stream_audio():
         with listeners_lock:
             active_listeners.append(listener_q)
         try:
-            listener_q.put_nowait(SILENCE_CHUNK)
+            listener_q.put_nowait(current_silence_frame() * 10)
             while True:
                 try:
-                    # Таймаут: после 30с тишины шлём keep-alive. Это заставляет
-                    # генератор выполнить yield -> Werkzeug замечает разрыв TCP,
-                    # и поток мёртвого клиента завершается (раньше висел вечно)
-                    yield listener_q.get(timeout=30)
+                    # Короткий таймаут: пока DJ готовит следующий трек, очередь
+                    # пустеет, и слушатель должен получать тишину, а не ждать
+                    # до 30 с (это давало провалы в эфире на время yt-dlp).
+                    yield listener_q.get(timeout=0.5)
                 except queue.Empty:
-                    yield current_silence_frame()
+                    yield current_silence_frame() * 19
         except GeneratorExit:
             pass
         finally:
