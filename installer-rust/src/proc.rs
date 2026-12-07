@@ -90,19 +90,54 @@ pub fn pythonw() -> Option<(String, Vec<String>)> {
 
 /// Чистое правило выбора интерпретатора: только pythonw, без консольного py -3.
 fn pythonw_from_where(where_output: Option<&str>) -> Option<(String, Vec<String>)> {
-    let first = where_output?.lines().next()?.trim();
-    if first.is_empty() {
-        return None;
+    for line in where_output?.lines() {
+        let candidate = line.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        // Алиас Microsoft Store (WindowsApps) - не интерпретатор: запуск
+        // открывает магазин или падает. Ищем настоящий pythonw.
+        if candidate.to_lowercase().contains("\\windowsapps\\") {
+            continue;
+        }
+        return Some((candidate.to_string(), Vec::new()));
     }
-    Some((first.to_string(), Vec::new()))
+    None
+}
+
+fn port_owner_pid() -> Option<String> {
+    output_hidden("powershell", &[
+        "-NoProfile", "-Command",
+        "$p = Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess; if ($p) { $p }",
+    ]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn our_child_alive() -> bool {
+    if let Ok(mut slot) = SERVER_CHILD.lock() {
+        if let Some((_, Some(child))) = slot.as_mut() {
+            return child.try_wait().ok().flatten().is_none();
+        }
+    }
+    false
 }
 
 pub fn server_up() -> bool {
-    std::net::TcpStream::connect_timeout(
+    let connected = std::net::TcpStream::connect_timeout(
         &"127.0.0.1:5000".parse().unwrap(),
         std::time::Duration::from_millis(250),
     )
-    .is_ok()
+    .is_ok();
+    if !connected {
+        return false;
+    }
+    // Порт слушает кто-то. Это наш сервер, только если жив наш ребёнок
+    // или владелец порта действительно pythonw с server.py.
+    if our_child_alive() {
+        return true;
+    }
+    port_owner_pid()
+        .map(|pid| port_owner_is_our_server(&pid))
+        .unwrap_or(false)
 }
 
 /// Запуск сервера в фоне: pythonw, без окна, отвязан от родителя.
@@ -287,11 +322,7 @@ pub fn port_owner_is_our_server(pid: &str) -> bool {
 
 pub fn kill_server() {
     // Порт 5000 держит наш сервер — гасим по PID, чтобы не попасть в чужой процесс.
-    if let Some(pid) = output_hidden("powershell", &[
-        "-NoProfile", "-Command",
-        "$p = Get-NetTCPConnection -LocalPort 5000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess; if ($p) { $p }",
-    ]) {
-        let pid = pid.trim().to_string();
+    if let Some(pid) = port_owner_pid() {
         if port_owner_is_our_server(&pid) {
             let _ = run_hidden("taskkill", &["/PID", &pid, "/F"]);
         }
@@ -395,17 +426,32 @@ pub fn disable_autostart() {
     let _ = run_hidden("reg", &["delete", RUN_KEY, "/v", "ETS2RadioDJ", "/f"]);
 }
 
-pub fn autostart_enabled() -> bool {
-    output_hidden("reg", &["query", RUN_KEY, "/v", "ETS2RadioDJ"]).is_some()
+fn autostart_key_present(query_output: Option<&str>) -> bool {
+    // reg query для отсутствующего ключа завершается с кодом 1 и пустым
+    // stdout, но output_hidden всё равно возвращает Some("") — поэтому
+    // смотрим на содержимое, а не на факт запуска.
+    query_output
+        .map(|out| out.to_lowercase().contains("ets2radiodj"))
+        .unwrap_or(false)
 }
 
-pub fn desktop_shortcut(app_dir: &Path) -> Result<(), String> {
+pub fn autostart_enabled() -> bool {
+    autostart_key_present(output_hidden("reg", &["query", RUN_KEY, "/v", "ETS2RadioDJ"]).as_deref())
+}
+
+pub fn deploy_launcher(app_dir: &Path) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = app_dir.join("ETS2 Radio DJ.exe");
     if me != target {
         std::fs::create_dir_all(app_dir).ok();
         std::fs::copy(&me, &target).map_err(|e| format!("copy exe: {}", e))?;
     }
+    Ok(())
+}
+
+pub fn desktop_shortcut(app_dir: &Path) -> Result<(), String> {
+    deploy_launcher(app_dir)?;
+    let target = app_dir.join("ETS2 Radio DJ.exe");
     let ps = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
          $d = $ws.SpecialFolders('Desktop'); \
@@ -415,9 +461,9 @@ pub fn desktop_shortcut(app_dir: &Path) -> Result<(), String> {
          $sc.IconLocation = '{},0'; \
          $sc.Description = 'Личное радио YouTube Music для ETS2'; \
          $sc.Save()",
-        target.display(),
-        app_dir.display(),
-        target.display()
+        target.display().to_string().replace('\'', "''"),
+        app_dir.display().to_string().replace('\'', "''"),
+        target.display().to_string().replace('\'', "''")
     );
     let code = run_hidden("powershell", &[
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps,
@@ -439,11 +485,17 @@ pub fn extract_bundle(bundle: &[u8], app_dir: &Path) -> Result<usize, String> {
         let mut file = archive.by_index(i).map_err(|e| format!("zip: {e}"))?;
         let Some(rel) = file.enclosed_name() else { continue };
         let out = app_dir.join(rel);
-        if file.is_dir() { std::fs::create_dir_all(&out).ok(); continue; }
-        if let Some(parent) = out.parent() { std::fs::create_dir_all(parent).ok(); }
+        if file.is_dir() { std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?; continue; }
+        if let Some(parent) = out.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?; }
         let mut f = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         std::io::copy(&mut file, &mut f).map_err(|e| format!("копирование: {e}"))?;
         n += 1;
+    }
+    // Неполный бандл не должен ставиться «успешно».
+    for required in ["server.py", "index.html", "requirements.txt"] {
+        if !app_dir.join(required).exists() {
+            return Err(format!("в бандле нет {required}"));
+        }
     }
     // Пользовательские данные из папки, откуда запущен exe
     if let Ok(me) = std::env::current_exe() {
@@ -516,7 +568,16 @@ pub fn open_folder(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{port_owner_is_our_server, pythonw, pythonw_from_where, try_acquire_named_mutex};
+    use super::{autostart_key_present, port_owner_is_our_server, pythonw, pythonw_from_where, try_acquire_named_mutex};
+
+    #[test]
+    fn autostart_query_without_the_run_key_is_false() {
+        assert!(!autostart_key_present(None));
+        assert!(!autostart_key_present(Some("")));
+        assert!(autostart_key_present(Some(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    ETS2RadioDJ    REG_SZ    \"C:\\x\\ETS2 Radio DJ.exe\" --tray"
+        )));
+    }
 
     #[test]
     fn python_fallback_never_uses_console_mode_py_three() {
@@ -532,6 +593,12 @@ mod tests {
         );
         assert_eq!(pythonw_from_where(None), None);
         assert_eq!(pythonw_from_where(Some("")), None);
+        assert_eq!(
+            pythonw_from_where(Some(
+                "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\pythonw.exe\nC:\\Python312\\pythonw.exe\n"
+            )),
+            Some(("C:\\Python312\\pythonw.exe".to_string(), Vec::new()))
+        );
         assert_ne!(
             pythonw_from_where(Some("py -3")),
             Some(("py".to_string(), vec!["-3".to_string()]))

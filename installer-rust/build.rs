@@ -14,13 +14,23 @@ fn main() {
             .expect("failed to run _make_bundle.py");
         assert!(status.success(), "_make_bundle.py failed, refusing to embed a stale bundle");
     }
-    println!("cargo:rerun-if-changed=../_make_bundle.py");
-    println!("cargo:rerun-if-changed=../server.py");
-    println!("cargo:rerun-if-changed=../index.html");
-    println!("cargo:rerun-if-changed=../static/style.css");
-    println!("cargo:rerun-if-changed=../static/app.js");
-    println!("cargo:rerun-if-changed=../overlay.html");
-    println!("cargo:rerun-if-changed=../smtc_bridge.ps1");
+    // Всё, что попадает в бандл, должно пересобирать exe.
+    for p in [
+        "../_make_bundle.py",
+        "../server.py",
+        "../index.html",
+        "../static/style.css",
+        "../static/app.js",
+        "../overlay.html",
+        "../smtc_bridge.ps1",
+        "../requirements.txt",
+        "../README.md",
+        "../LICENSE",
+        "../start_radio.bat",
+        "../RadioWidget/AppPackages/RadioWidget_Registered",
+    ] {
+        println!("cargo:rerun-if-changed={p}");
+    }
 
     // Иконка трекается в репо (app.ico), а не в игноре — иначе exe без лого.
     if Path::new("app.ico").exists() {
