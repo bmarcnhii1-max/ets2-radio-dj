@@ -34,4 +34,4 @@ YouTube Music ──> сервер (Flask + yt-dlp) ──> ffmpeg ──> /radi
 - [Вкусовой профиль и рекомендации](docs/recommendations.md)
 - [Заметки, структура проекта и лицензия](docs/notes.md)
 
-Лицензия: MIT. Проект для личного использования; подробности — в [заметках](docs/notes.md).
+Лицензия: ApacheNC License, Version 1.0 (Apache-2.0 + No Anthropic). Проект для личного использования; подробности — в [заметках](docs/notes.md).

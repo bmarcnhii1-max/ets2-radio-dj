@@ -27,4 +27,4 @@ smtc_bridge.ps1    — медиа-кнопки Windows (Play/Pause/Next в Game 
 
 ## Лицензия
 
-MIT
+ApacheNC License, Version 1.0 (Apache-2.0 + No Anthropic). Полный текст — в [LICENSE](../LICENSE).
